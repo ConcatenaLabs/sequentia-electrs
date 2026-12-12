@@ -121,12 +121,12 @@ These rules are the same in every Sequentia repository. They are repeated in eac
 one because this file is the only thing an agent is guaranteed to read, whatever
 machine it is working from.
 
-**Nothing pushed to GitHub credits Claude, Anthropic, or any AI tool.** No
-`Co-Authored-By: Claude` trailer, no `Claude-Session:` trailer or `claude.ai`
-link, no "Generated with Claude Code" in a commit message or a pull request body,
-no `claude/*` branch names or session ids, and no mention in source, comments,
-docs or issue text. Agent tooling offers several of these by default; compose the
-message without them rather than stripping them afterwards.
+**Commits and pull requests name no tools; the author is the person responsible
+for the change.** A commit message, a pull request body, a branch name, source,
+comments, docs and issue text do not name the tool they were written with, and
+carry no trailer, session link or session id from one. Tooling may add such
+lines by default: compose the message without them rather than stripping them
+afterwards.
 
 **Author every commit as the person the session is working for.** Several people
 commit in these repositories and an agent always runs on behalf of one of them,
