@@ -6,7 +6,7 @@ for the Sequentia sidechain and its Bitcoin testnet4 parent chain. It backs the
 live block explorer and public API at https://sequentiatestnet.com/.
 
 Sequentia is a Bitcoin sidechain for asset tokenization and disintermediated
-exchanges, built as a fork of Blockstream Elements 23.3.3. Everything here is
+exchanges, built as a fork of Blockstream Elements. Everything here is
 **testnet software**; no mainnet is running yet (the node's `sequentia` chain
 parameters are a placeholder).
 
@@ -21,7 +21,7 @@ One codebase produces two indexer binaries:
 
 | Repo | Role |
 |---|---|
-| [Sequentia](https://github.com/ConcatenaLabs/Sequentia) | The Sequentia node (`sequentiad`, a fork of Elements 23.3.3): consensus, anchoring, proof of stake, open fee market, plus the canonical protocol documentation in `doc/sequentia/`. This indexer reads blocks from that node. |
+| [Sequentia](https://github.com/ConcatenaLabs/Sequentia) | The Sequentia node (`sequentiad`, a fork of Elements): consensus, anchoring, proof of stake, open fee market, plus the canonical protocol documentation in `doc/sequentia/`. This indexer reads blocks from that node. |
 | [sequentia-explorer](https://github.com/ConcatenaLabs/sequentia-explorer) | Sequentia block explorer frontend (esplora fork); it consumes this indexer's REST API over HTTP. There is no build-time coupling between the two repos. |
 | `sequentia-electrs` (this repo) | The electrs fork: Rust indexer + Esplora REST API for Sequentia and its Bitcoin testnet4 parent chain. |
 
