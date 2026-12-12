@@ -123,9 +123,10 @@ machine it is working from.
 
 **Commits and pull requests name no tools; the author is the person responsible
 for the change.** A commit message, a pull request body, a branch name, source,
-comments, docs and issue text carry no tool name, tool trailer, session link or
-session id. Tooling may add such lines by default: compose the message without
-them rather than stripping them afterwards.
+comments, docs and issue text do not name the tool they were written with, and
+carry no trailer, session link or session id from one. Tooling may add such
+lines by default: compose the message without them rather than stripping them
+afterwards.
 
 **Author every commit as the person the session is working for.** Several people
 commit in these repositories and an agent always runs on behalf of one of them,
