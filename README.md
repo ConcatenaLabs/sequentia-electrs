@@ -85,9 +85,9 @@ curl https://sequentiatestnet.com/testnet4/api/blocks/tip/height
   (`electrs/README.md`, `electrs/doc/usage.md`, `electrs/doc/schema.md`).
 - `rust-elements/` - vendored fork of the `elements` crate (0.26.1 from
   crates.io) with a `sequentia` cargo feature that handles Sequentia's header
-  and issuance serialization. electrs and `anchor-decode-check` depend on it
-  via a `path = "../rust-elements"` Cargo patch, so the two directories must
-  stay siblings at the repo root.
+  and issuance serialization. `electrs` and `anchor-decode-check` depend on it
+  via a `path = "../rust-elements"` dependency/patch, so the three directories
+  must stay siblings at the repo root.
 - `anchor-decode-check/` - small standalone validator: decodes a captured
   Sequentia block header through `rust-elements` and asserts the parsed anchor
   and recomputed block hash match what `sequentiad` reported. Also contains
@@ -414,6 +414,12 @@ index drops it, and once it is mined again the index holds it once, at the
 new block. Its header says how to run it (a Sequentia checkout's functional
 test framework, the sequentia-contracts harness and `seqc`, and this electrs).
 
+`electrs/tests/regtest/tx_finality_reorg.py` checks transaction finality
+statuses, per-asset fees, below-quorum blocks, and anchor-driven
+reorganisations (including restarting on the same database via
+`run-electrs-supervised.sh` after a crash). Its header documents how to run it
+against a local Sequentia checkout.
+
 The standalone header-decode validator checks a real captured Sequentia
 header byte-for-byte (parsed anchor + recomputed block hash vs the node):
 
@@ -421,15 +427,37 @@ header byte-for-byte (parsed anchor + recomputed block hash vs the node):
 cd anchor-decode-check && cargo run --bin anchor-decode-check
 ```
 
+CI (`.github/workflows/ci.yml`) runs upstream electrs' checks and its Bitcoin
+and Liquid test suites from the repository root, the Sequentia-mode check and
+unit tests (`cargo test --features sequentia --lib --bins`), and the vendored
+`rust-elements` test suite on every pull request and on `main`. The Python
+regtest scripts under `electrs/tests/regtest/` require a local Sequentia node
+checkout and are not run in CI.
+
 Upstream's own test suite and docs are under `electrs/` (see
 `electrs/README.md`).
 
 ## Contributing
 
 - Development happens on `main`; open PRs against it.
-- The full, file-level list of changes vs upstream is in
-  [SEQUENTIA-CHANGES.md](SEQUENTIA-CHANGES.md). Keep it updated when you touch
-  the fork surface.
+- Keep Sequentia-specific changes small and gated behind the `sequentia` Cargo
+  feature so upstream fixes stay mergeable. The full, file-level list of
+  changes vs upstream is in [SEQUENTIA-CHANGES.md](SEQUENTIA-CHANGES.md); keep
+  it updated when you touch the fork surface.
+- Serialization changes in `rust-elements/` (header anchor and issuance
+  denomination) must keep encode, decode, and block hashing byte-for-byte
+  aligned with `sequentiad`; change all three together.
+- Contract templates are compiled with the SimplicityHL compiler pinned by the
+  `sequentia-contracts` dependency in `electrs/Cargo.toml`. Bump that commit
+  pin together with the registry's compiler pin, or template commitment roots
+  stop matching. Keep the script-recomputation check in front of any new
+  decoding logic in `electrs/src/elements/contracts.rs`: a spend is named only
+  when the template and decoded values recompute the spent script.
+- Never cache chain-dependent REST responses for long (`ttl_by_depth` in
+  `electrs/src/rest.rs`): a Sequentia block leaves the chain whenever Bitcoin
+  reorganises its anchor, at any depth.
+- When resolving a limitation listed under "Known limitations", update that
+  section in the same PR.
 - When the REST API surface changes, update the frontend in
   [sequentia-explorer](https://github.com/ConcatenaLabs/sequentia-explorer)
   to match.
