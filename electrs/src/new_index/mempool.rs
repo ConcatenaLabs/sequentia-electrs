@@ -78,6 +78,8 @@ pub struct Mempool {
     edges: HashMap<OutPoint, (Txid, u32)>,          // OutPoint -> (spending_txid, spending_vin)
     recent: ArrayDeque<TxOverview, RECENT_TXS_SIZE, Wrapping>, // The N most recent txs to enter the mempool
     backlog_stats: (BacklogStats, Instant),
+    backlog_stats_dirty: bool,
+    broadcast_epoch: u64,
 
     // monitoring
     latency: HistogramVec, // mempool requests latency
@@ -145,6 +147,8 @@ impl Mempool {
                 BacklogStats::default(),
                 Instant::now() - Duration::from_secs(BACKLOG_STATS_TTL),
             ),
+            backlog_stats_dirty: false,
+            broadcast_epoch: 0,
             latency: metrics.histogram_vec(
                 HistogramOpts::new("mempool_latency", "Mempool requests latency (in seconds)"),
                 &["part"],
@@ -375,6 +379,18 @@ impl Mempool {
             .start_timer();
         let feeinfo: Vec<&TxFeeInfo> = self.feeinfo.values().collect();
         self.backlog_stats = (BacklogStats::from_feeinfo_slice(&feeinfo), Instant::now());
+        self.backlog_stats_dirty = false;
+    }
+
+    fn needs_backlog_stats_refresh(&self) -> bool {
+        self.backlog_stats_dirty
+            || self.backlog_stats.1.elapsed() > Duration::from_secs(BACKLOG_STATS_TTL)
+    }
+
+    fn maybe_refresh_backlog_stats(&mut self) {
+        if self.needs_backlog_stats_refresh() {
+            self.update_backlog_stats();
+        }
     }
 
     /// Index a transaction the daemon has just accepted, without waiting for
@@ -390,8 +406,68 @@ impl Mempool {
             .chain_err(|| format!("add_by_txid cannot find {}", txid))?;
         let mut txs_map = HashMap::new();
         txs_map.insert(txid, tx);
-        mempool.write().unwrap().add(txs_map);
+        mempool.write().unwrap().add_from_broadcast(txs_map);
         Ok(())
+    }
+
+    fn add_from_broadcast(&mut self, txs_map: HashMap<Txid, Transaction>) {
+        self.broadcast_epoch = self.broadcast_epoch.wrapping_add(1);
+        self.add(txs_map);
+        self.count
+            .with_label_values(&["txs"])
+            .set(self.txstore.len() as f64);
+        if self.backlog_stats_dirty {
+            self.update_backlog_stats();
+        }
+    }
+
+    /// Apply a poll batch fetched while `broadcast_epoch` was `start_epoch`.
+    /// If a broadcast raced with the poll, drop any fetched transaction (and
+    /// its descendants in the batch) that conflicts with an already-indexed
+    /// outpoint spend so the stale poll cannot evict the newer replacement.
+    fn add_from_poll(&mut self, mut fetched_txs: HashMap<Txid, Transaction>, start_epoch: u64) {
+        if self.broadcast_epoch != start_epoch {
+            let mut stale: HashSet<Txid> = fetched_txs
+                .iter()
+                .filter(|(txid, tx)| {
+                    tx.input.iter().any(|txin| {
+                        matches!(
+                            self.edges.get(&txin.previous_output),
+                            Some((spender, _)) if spender != *txid
+                        )
+                    })
+                })
+                .map(|(txid, _)| *txid)
+                .collect();
+            if !stale.is_empty() {
+                loop {
+                    let before = stale.len();
+                    for (txid, tx) in &fetched_txs {
+                        if stale.contains(txid) {
+                            continue;
+                        }
+                        if tx
+                            .input
+                            .iter()
+                            .any(|txin| stale.contains(&txin.previous_output.txid))
+                        {
+                            stale.insert(*txid);
+                        }
+                    }
+                    if stale.len() == before {
+                        break;
+                    }
+                }
+                debug!(
+                    "skipping {} stale poll mempool transactions conflicting with a concurrent broadcast",
+                    stale.len()
+                );
+                fetched_txs.retain(|txid, _| !stale.contains(txid));
+            }
+        }
+        if !fetched_txs.is_empty() {
+            self.add(fetched_txs);
+        }
     }
 
     /// Index transactions the daemon holds in its mempool. One that spends an
@@ -451,6 +527,9 @@ impl Mempool {
         }
 
         // Add to txstore and indexes
+        if !txs_map.is_empty() {
+            self.backlog_stats_dirty = true;
+        }
         for (txid, tx) in txs_map {
             self.txstore.insert(txid, tx);
             let tx = self.txstore.get(&txid).expect("was just added");
@@ -589,9 +668,9 @@ impl Mempool {
     /// pair); the edge of the outpoint they share then names one of them, and
     /// `remove` leaves it alone when the other goes.
     ///
-    /// A poll's batch may hold a transaction that a broadcast replaced while
-    /// the batch was being fetched. It then takes the replacement's place
-    /// here, until the next poll finds it gone and indexes the replacement.
+    /// Stale poll batches that raced with a concurrent broadcast are filtered
+    /// in `add_from_poll` before reaching `add`, so a poll does not evict a
+    /// newer broadcast replacement.
     fn evict_conflicts(&mut self, txs: &HashMap<Txid, Transaction>) {
         let mut conflicts = HashSet::new();
         for (txid, tx) in txs {
@@ -685,6 +764,7 @@ impl Mempool {
             .observe(to_remove.len() as f64);
         let _timer = self.latency.with_label_values(&["remove"]).start_timer();
 
+        let mut removed_any = false;
         for txid in &to_remove {
             // Already gone: a replacement that came in through a broadcast
             // evicts what it conflicts with, ahead of the poll that would.
@@ -695,6 +775,7 @@ impl Mempool {
                     continue;
                 }
             };
+            removed_any = true;
 
             self.feeinfo.remove(*txid);
 
@@ -722,6 +803,10 @@ impl Mempool {
                     ),
                 }
             }
+        }
+
+        if removed_any {
+            self.backlog_stats_dirty = true;
         }
 
         #[cfg(feature = "liquid")]
@@ -752,10 +837,15 @@ impl Mempool {
         daemon: &Daemon,
         tip: &BlockHash,
     ) -> Result<bool> {
-        let (_timer, count) = {
+        let (_timer, count, start_epoch, indexed_before) = {
             let mempool = mempool.read().unwrap();
             let timer = mempool.latency.with_label_values(&["update"]).start_timer();
-            (timer, mempool.count.clone())
+            (
+                timer,
+                mempool.count.clone(),
+                mempool.broadcast_epoch,
+                mempool.txids_set(),
+            )
         };
 
         // Get bitcoind's current list of mempool txids
@@ -763,16 +853,23 @@ impl Mempool {
             .getmempooltxids()
             .chain_err(|| "failed to update mempool from daemon")?;
 
-        // Get the list of mempool txids in the local mempool view
-        let indexed_txids = mempool.read().unwrap().txids_set();
-
-        // Remove evicted mempool transactions from the local mempool view
-        let evicted_txids = indexed_txids
+        // Remove evicted mempool transactions from the local mempool view.
+        // Diff against the pre-RPC snapshot so a transaction added concurrently
+        // via `add_by_txid` during `getmempooltxids()` is never evicted by a
+        // stale daemon snapshot.
+        let evicted_txids = indexed_before
             .difference(&bitcoind_txids)
             .collect::<HashSet<_>>();
         if !evicted_txids.is_empty() {
-            mempool.write().unwrap().remove(evicted_txids);
+            let mut mp = mempool.write().unwrap();
+            mp.remove(evicted_txids);
+            count
+                .with_label_values(&["txs"])
+                .set(mp.txstore.len() as f64);
         } // avoids acquiring a lock when there are no evictions
+
+        // Get the current list of mempool txids in the local mempool view
+        let indexed_txids = mempool.read().unwrap().txids_set();
 
         // Find transactions available in bitcoind's mempool but not indexed locally
         let new_txids = bitcoind_txids
@@ -796,6 +893,13 @@ impl Mempool {
             .set(new_txids.len() as f64);
 
         if new_txids.is_empty() {
+            if mempool.read().unwrap().needs_backlog_stats_refresh() {
+                let mut mp = mempool.write().unwrap();
+                count
+                    .with_label_values(&["txs"])
+                    .set(mp.txstore.len() as f64);
+                mp.maybe_refresh_backlog_stats();
+            }
             return Ok(true);
         }
 
@@ -855,16 +959,20 @@ impl Mempool {
         if !fetched_txs.is_empty() {
             let mut mempool = mempool.write().unwrap();
 
-            mempool.add(fetched_txs);
+            mempool.add_from_poll(fetched_txs, start_epoch);
 
             count
                 .with_label_values(&["txs"])
                 .set(mempool.txstore.len() as f64);
 
-            // Update cached backlog stats (if expired)
-            if mempool.backlog_stats.1.elapsed() > Duration::from_secs(BACKLOG_STATS_TTL) {
-                mempool.update_backlog_stats();
-            }
+            // Update cached backlog stats (if dirty or expired)
+            mempool.maybe_refresh_backlog_stats();
+        } else if mempool.read().unwrap().needs_backlog_stats_refresh() {
+            let mut mempool = mempool.write().unwrap();
+            count
+                .with_label_values(&["txs"])
+                .set(mempool.txstore.len() as f64);
+            mempool.maybe_refresh_backlog_stats();
         }
 
         trace!("mempool is synced");
@@ -1323,5 +1431,75 @@ mod tests {
             txids(&[sound.0, sound_child.0, replacement.0])
         );
         assert_consistent(&mempool);
+    }
+
+    #[test]
+    fn stale_poll_does_not_evict_concurrent_broadcast_replacement() {
+        let mut mempool = mempool();
+        let (coin, unrelated_coin) = (confirmed(1), confirmed(2));
+        let original = tx(&[coin], &[90_000], 0);
+        let original_child = tx(&[OutPoint::new(original.0, 0)], &[80_000], 0);
+        let replacement = tx(&[coin], &[70_000], 1);
+        let unrelated = tx(&[unrelated_coin], &[90_000], 0);
+
+        // Poll begins before the broadcast replacement arrives.
+        let start_epoch = mempool.broadcast_epoch;
+
+        // Meanwhile, the replacement is broadcast and indexed immediately.
+        let mut broadcast_batch = HashMap::new();
+        broadcast_batch.insert(replacement.0, replacement.1.clone());
+        mempool.add_from_broadcast(broadcast_batch);
+        assert_eq!(mempool.txids_set(), txids(&[replacement.0]));
+        assert_eq!(spender(&mempool, &coin), Some(replacement.0));
+
+        // The stale poll finishes with the replaced original, its child, and an
+        // unrelated tx. The original and its child must be dropped while the
+        // replacement remains intact and the unrelated tx is indexed.
+        let mut stale_poll_batch = HashMap::new();
+        stale_poll_batch.insert(original.0, original.1.clone());
+        stale_poll_batch.insert(original_child.0, original_child.1.clone());
+        stale_poll_batch.insert(unrelated.0, unrelated.1.clone());
+        mempool.add_from_poll(stale_poll_batch, start_epoch);
+
+        assert_eq!(
+            mempool.txids_set(),
+            txids(&[replacement.0, unrelated.0])
+        );
+        assert_eq!(spender(&mempool, &coin), Some(replacement.0));
+        assert_eq!(spender(&mempool, &unrelated_coin), Some(unrelated.0));
+        assert_consistent(&mempool);
+    }
+
+    #[test]
+    fn backlog_stats_refresh_on_broadcast_rbf_and_removal_only_poll() {
+        let mut mempool = mempool();
+        let (coin1, coin2) = (confirmed(1), confirmed(2));
+        let first = tx(&[coin1], &[90_000], 0);
+        let replacement = tx(&[coin1], &[70_000], 1);
+        let second = tx(&[coin2], &[85_000], 0);
+
+        add(&mut mempool, &[&first, &second]);
+        mempool.update_backlog_stats();
+        assert_eq!(mempool.backlog_stats().count, 2);
+        assert!(!mempool.backlog_stats_dirty);
+
+        // Broadcast RBF updates backlog stats immediately even within TTL.
+        let mut broadcast_batch = HashMap::new();
+        broadcast_batch.insert(replacement.0, replacement.1.clone());
+        mempool.add_from_broadcast(broadcast_batch);
+        assert!(!mempool.backlog_stats_dirty);
+        assert_eq!(mempool.backlog_stats().count, 2);
+        #[cfg(not(feature = "liquid"))]
+        assert_eq!(mempool.backlog_stats().total_fee, 30_000 + 15_000);
+
+        // Removal-only eviction marks backlog stats dirty so the poll refreshes
+        // them even when `new_txids` is empty and TTL has not expired.
+        remove(&mut mempool, &[replacement.0, second.0]);
+        assert!(mempool.backlog_stats_dirty);
+        assert!(mempool.needs_backlog_stats_refresh());
+        mempool.maybe_refresh_backlog_stats();
+        assert!(!mempool.backlog_stats_dirty);
+        assert_eq!(mempool.backlog_stats().count, 0);
+        assert_eq!(mempool.backlog_stats().total_fee, 0);
     }
 }

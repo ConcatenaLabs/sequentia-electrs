@@ -98,7 +98,7 @@ impl Query {
     pub fn update_tip_anchor_check(&self) {
         use crate::elements::finality;
         let check = match self.chain.tip_anchor() {
-            Some(_) => match self.daemon.get_anchor_status() {
+            Some(_) => match self.daemon.get_anchor_status_once() {
                 Ok(answer) => finality::tip_anchor_check_from_json(&answer),
                 Err(e) => {
                     debug!("no anchor status from the node: {}", e);

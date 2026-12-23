@@ -33,17 +33,20 @@ impl TxFeeInfo {
 }
 
 /// The fee a transaction pays: what its inputs hold over what its outputs
-/// carry. Zero when an input's previous output is not known (the inputs then
-/// add up to less than the outputs), as the fee cannot be told.
+/// carry. Zero when any input's previous output is not known, as the fee
+/// cannot be told.
 #[cfg(not(feature = "liquid"))]
 pub fn get_tx_fee(tx: &Transaction, prevouts: &HashMap<u32, &TxOut>, _network: Network) -> u64 {
     if tx.is_coinbase() {
         return 0;
     }
 
-    let total_in: u64 = prevouts
-        .values()
-        .map(|prevout| prevout.value.to_sat())
+    if !(0..tx.input.len() as u32).all(|i| prevouts.contains_key(&i)) {
+        return 0;
+    }
+
+    let total_in: u64 = (0..tx.input.len() as u32)
+        .map(|i| prevouts[&i].value.to_sat())
         .sum();
     let total_out: u64 = tx.output.iter().map(|vout| vout.value.to_sat()).sum();
     total_in.saturating_sub(total_out)
@@ -149,9 +152,15 @@ mod tests {
         assert!(info.fee_per_vbyte > 0.0);
 
         // An input whose previous output is not known: no fee can be told,
-        // and none is made up.
+        // and none is made up — even when the remaining known inputs alone
+        // exceed the outputs.
         prevouts.remove(&1);
         assert_eq!(get_tx_fee(&tx, &prevouts, Network::Regtest), 0);
+
+        let large_first = txout(120_000);
+        let mut partial_prevouts: HashMap<u32, &TxOut> = HashMap::new();
+        partial_prevouts.insert(0, &large_first);
+        assert_eq!(get_tx_fee(&tx, &partial_prevouts, Network::Regtest), 0);
     }
 
     #[cfg(feature = "liquid")]
