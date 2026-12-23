@@ -724,6 +724,7 @@ mod tests {
             time: Default::default(),
             height: Default::default(),
             bitcoin_anchor: None, // an Elements dynafed header carries no anchor
+            pos_witness: None,
         };
         assert_eq!(
             header.calculate_dynafed_params_root().unwrap().to_hex(),
