@@ -326,6 +326,14 @@ impl Config {
 
         #[cfg(feature = "sequentia")]
         let args = args.arg(
+            Arg::with_name("pos_finality_height")
+                .long("pos-finality-height")
+                .help("Activation height for PoS finality round witnesses appended to block headers (default 265500 on sequentiatest, 0 elsewhere)")
+                .takes_value(true),
+        );
+
+        #[cfg(feature = "sequentia")]
+        let args = args.arg(
             Arg::with_name("contract_registry_url")
                 .long("contract-registry-url")
                 .help("Base URL of a Sequentia registry (for example http://127.0.0.1:8090); its verified contract templates name the contract spends served at /tx/:txid/contracts and /contracts/")
@@ -375,6 +383,19 @@ impl Config {
         #[cfg(feature = "sequentia")]
         if m.is_present("no_bitcoin_anchor") {
             elements::BITCOIN_ANCHOR.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+        #[cfg(feature = "sequentia")]
+        {
+            let default_pos_finality_height = match network_type {
+                Network::SequentiaTestnet => 265_500u32,
+                _ => 0u32,
+            };
+            let pos_finality_height = m
+                .value_of("pos_finality_height")
+                .map(|s| s.parse::<u32>().expect("invalid --pos-finality-height"))
+                .unwrap_or(default_pos_finality_height);
+            elements::POS_FINALITY_HEIGHT
+                .store(pos_finality_height, std::sync::atomic::Ordering::Relaxed);
         }
 
         let default_daemon_port = match network_type {

@@ -2213,6 +2213,8 @@ mod tests {
                     ],
                 ).unwrap(),
                 inflation_keys: confidential::Value::Null,
+                #[cfg(feature = "sequentia")]
+                denomination: 0,
             }
         );
     }

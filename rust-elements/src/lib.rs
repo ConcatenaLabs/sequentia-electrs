@@ -83,7 +83,7 @@ pub use crate::blind::{
 pub use crate::block::ExtData as BlockExtData;
 pub use crate::block::{Block, BlockHeader};
 #[cfg(feature = "sequentia")]
-pub use crate::block::BITCOIN_ANCHOR;
+pub use crate::block::{BITCOIN_ANCHOR, POS_FINALITY_HEIGHT};
 pub use crate::ext::{ReadExt, WriteExt};
 pub use crate::fast_merkle_root::fast_merkle_root;
 pub use crate::hash_types::*;

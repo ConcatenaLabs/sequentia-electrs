@@ -36,6 +36,9 @@ macro_rules! impl_consensus_encoding {
 
 macro_rules! serde_struct_impl {
     ($name:ident, $($fe:ident),*) => (
+        serde_struct_impl!($name, $($fe),* ; optional:);
+    );
+    ($name:ident, $($fe:ident),* ; optional: $($opt:ident),*) => (
         #[cfg(feature = "serde")]
         impl<'de> $crate::serde::Deserialize<'de> for $name {
             fn deserialize<D>(deserializer: D) -> Result<$name, D::Error>
@@ -46,7 +49,7 @@ macro_rules! serde_struct_impl {
                 use $crate::serde::de::IgnoredAny;
 
                 #[allow(non_camel_case_types)]
-                enum Enum { Unknown__Field, $($fe),* }
+                enum Enum { Unknown__Field, $($fe,)* $($opt),* }
 
                 struct EnumVisitor;
                 impl<'de> $crate::serde::de::Visitor<'de> for EnumVisitor {
@@ -62,8 +65,11 @@ macro_rules! serde_struct_impl {
                     {
                         match v {
                             $(
-                            stringify!($fe) => Ok(Enum::$fe)
-                            ),*,
+                            stringify!($fe) => Ok(Enum::$fe),
+                            )*
+                            $(
+                            stringify!($opt) => Ok(Enum::$opt),
+                            )*
                             _ => Ok(Enum::Unknown__Field)
                         }
                     }
@@ -94,6 +100,7 @@ macro_rules! serde_struct_impl {
                         use $crate::serde::de::Error;
 
                         $(let mut $fe = None;)*
+                        $(let mut $opt = None;)*
 
                         loop {
                             match map.next_key::<Enum>()? {
@@ -103,6 +110,11 @@ macro_rules! serde_struct_impl {
                                 $(
                                     Some(Enum::$fe) => {
                                         $fe = Some(map.next_value()?);
+                                    }
+                                )*
+                                $(
+                                    Some(Enum::$opt) => {
+                                        $opt = Some(map.next_value()?);
                                     }
                                 )*
                                 None => { break; }
@@ -115,9 +127,13 @@ macro_rules! serde_struct_impl {
                                 None => return Err(A::Error::missing_field(stringify!($fe))),
                             };
                         )*
+                        $(
+                            let $opt = $opt.unwrap_or_default();
+                        )*
 
                         let ret = $name {
-                            $($fe),*
+                            $($fe,)*
+                            $($opt),*
                         };
 
                         Ok(ret)
@@ -125,7 +141,7 @@ macro_rules! serde_struct_impl {
                 }
                 // end type defs
 
-                static FIELDS: &'static [&'static str] = &[$(stringify!($fe)),*];
+                static FIELDS: &'static [&'static str] = &[$(stringify!($fe),)* $(stringify!($opt)),*];
 
                 deserializer.deserialize_struct(stringify!($name), FIELDS, Visitor)
             }
@@ -140,12 +156,15 @@ macro_rules! serde_struct_impl {
                 use $crate::serde::ser::SerializeStruct;
 
                 // Only used to get the struct length.
-                static FIELDS: &'static [&'static str] = &[$(stringify!($fe)),*];
+                static FIELDS: &'static [&'static str] = &[$(stringify!($fe),)* $(stringify!($opt)),*];
 
                 let mut st = serializer.serialize_struct(stringify!($name), FIELDS.len())?;
 
                 $(
                     st.serialize_field(stringify!($fe), &self.$fe)?;
+                )*
+                $(
+                    st.serialize_field(stringify!($opt), &self.$opt)?;
                 )*
 
                 st.end()
