@@ -73,7 +73,16 @@ curl https://sequentiatestnet.com/testnet4/api/blocks/tip/height
 - A contract instance's page reads every spend of its commitment root, a
   page at a time, and decodes each one to find the instance's own, since a
   spend's instance is known only once a template decodes it; past 100,000
-  spends of one root it stops and answers `truncated`.
+  spends, over that root and the instance's tapscript leaves together, it
+  stops and answers `truncated`.
+- A contract input's successors are searched for by recomputing output
+  scripts from candidate states, at most 2,000 of them for one transaction,
+  all its inputs together. A search that would take more is not made, and
+  `successors` then lists only an output that keeps the input's own script.
+- A status's anchor `depth` is counted up to the Bitcoin block the newest
+  Sequentia block is anchored to, not to Bitcoin's own tip: the node reports
+  no Bitcoin height past that anchor (`getanchorstatus`), so the Bitcoin
+  blocks mined since it are not counted.
 - The contract index is written as blocks are indexed: an index made before
   this indexer had it holds no contract rows for its older blocks, so an
   upgrade re-indexes from an empty database.
@@ -255,6 +264,15 @@ listings, and of a spend in `/tx/:txid/outspend(s)`) and
 - `bitcoin_anchor`: `height` and `hash` of the Bitcoin block it is anchored
   to, and `depth`, the Bitcoin blocks from that anchor up to the one the newest
   Sequentia block is anchored to, both counted (the newest anchor is depth 1).
+  `tip_anchor_status` is the node's own check of that newest anchor against
+  its Bitcoin daemon (the `anchorstatus` of `getanchorstatus`, which electrs
+  asks for every few seconds): `ok`, `stale`, `not_found`, `height_mismatch`,
+  `no_connection` or `not_validated`. While it reads `stale`, `not_found` or
+  `height_mismatch`, Bitcoin no longer holds the block the depth is counted up
+  to, and `depth` is 0. With `no_connection` or `not_validated` the depth is
+  the headers' alone, unchecked. The field is left out when the node has given
+  no check of that very anchor: its tip and the index's are a block apart, it
+  could not be asked for a minute, or its answer did not read.
 - `certification`: `certified`, as the node judges it; `signers`, the
   committee signatures the block carries; `quorum`, the signatures it needed,
   when the node knows it. A block below the quorum (an escaping-stall block)
@@ -264,7 +282,7 @@ listings, and of a spend in `/tx/:txid/outspend(s)`) and
 ```sh
 $ curl https://sequentiatestnet.com/api/tx/<txid>/status
 {"confirmed":true,"block_height":7315,"block_hash":"...","block_time":1730000000,
- "bitcoin_anchor":{"height":143437,"hash":"...","depth":3},
+ "bitcoin_anchor":{"height":143437,"hash":"...","depth":3,"tip_anchor_status":"ok"},
  "certification":{"certified":true,"signers":12,"quorum":11}}
 ```
 
@@ -279,6 +297,29 @@ in `fee_asset`, the asset of its fee output. A transaction paying fees in
 several assets (valid in a block, never relayed by the node) also carries
 `fees`, one `{asset, value}` per asset; `fee` and `fee_asset` are then the
 first.
+
+Where a fee is one number with no asset beside it (the mempool's fee totals
+and fee-rate histogram, the Electrum server's `fee` of an unconfirmed
+transaction, and `fee` in a `--features liquid` build), it is the total of the
+fee outputs in the chain's native asset when that is not zero, and otherwise
+the total in the first asset, in the order of the fee outputs, that a fee is
+paid in: a transaction paying its fee in another asset is not counted as
+paying none. Such a number
+is an amount of that asset, not of the native one.
+
+### Service limits
+
+The servers bound what one client can take from the rest:
+
+- REST: at most 64 requests are answered at once, at most 4 of them contract
+  requests (`/contracts/...`, `/tx/:txid/contracts`), which may decode many
+  transactions each. A request waits for its turn, and is answered
+  `503 Service Unavailable` if none comes within 30 seconds.
+- Electrum: at most 1,024 connections are served at once, and those past it
+  are closed as they are accepted. A request line may be 1 MiB long. A
+  connection that sends nothing for 10 minutes is closed (clients keep one
+  open with `server.ping`), as is one that takes none of what it is sent for
+  a minute.
 
 ### `GET /sequentia/checkpoints`
 
@@ -419,6 +460,16 @@ statuses, per-asset fees, below-quorum blocks, and anchor-driven
 reorganisations (including restarting on the same database via
 `run-electrs-supervised.sh` after a crash). Its header documents how to run it
 against a local Sequentia checkout.
+
+The mempool view's handling of Replace-By-Fee (a replacement evicts what it
+conflicts with, descendants included, whether it comes through a broadcast or
+a poll) has unit tests in every mode, and `test_rest_broadcast_rbf`
+(`electrs/tests/rest.rs`, Bitcoin mode) replaces transactions through the REST
+API against a real node:
+
+```sh
+cd electrs && cargo test --lib mempool && cargo test --test rest test_rest_broadcast_rbf
+```
 
 The standalone header-decode validator checks a real captured Sequentia
 header byte-for-byte (parsed anchor + recomputed block hash vs the node):

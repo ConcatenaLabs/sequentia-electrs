@@ -870,6 +870,117 @@ fn test_rest_broadcast_get() -> Result<()> {
     Ok(())
 }
 
+/// Replace-By-Fee through the broadcast endpoint: each replacement takes the
+/// place of what it conflicts with, descendants included, at once, and the
+/// polls and blocks that follow find a mempool view they can go on from.
+#[cfg(not(feature = "liquid"))]
+#[test]
+fn test_rest_broadcast_rbf() -> Result<()> {
+    let (rest_handle, rest_addr, mut tester) = common::init_rest_tester().unwrap();
+
+    // One coin of the node's wallet, spent in several conflicting ways.
+    let unspent: Value = tester.node_client().call("listunspent", &[])?;
+    let coin = unspent[0].clone();
+    let coin_txid = coin["txid"].as_str().unwrap().to_string();
+    let coin_vout = coin["vout"].as_u64().unwrap();
+    let coin_value = Amount::from_btc(coin["amount"].as_f64().unwrap()).unwrap();
+    let dest = tester.newaddress()?.to_string();
+
+    // A signed transaction spending `txid:vout`, worth `value`, to `dest` for `fee`.
+    let spend = |tester: &common::TestRunner, txid: &str, vout: u64, value: Amount, fee: u64| -> Result<String> {
+        let paid = value - Amount::from_sat(fee);
+        let mut outputs = serde_json::Map::new();
+        outputs.insert(dest.clone(), serde_json::json!(paid.to_btc()));
+        let raw: String = tester.node_client().call(
+            "createrawtransaction",
+            &[
+                serde_json::json!([{ "txid": txid, "vout": vout }]),
+                serde_json::json!([outputs]),
+            ],
+        )?;
+        let signed: Value = tester
+            .node_client()
+            .call("signrawtransactionwithwallet", &[raw.into()])?;
+        assert_eq!(signed["complete"].as_bool(), Some(true));
+        Ok(signed["hex"].as_str().unwrap().to_string())
+    };
+    let broadcast = |tx_hex: &str| -> Result<String> {
+        let resp = ureq::post(&format!("http://{}/tx", rest_addr)).send(tx_hex)?;
+        assert_eq!(resp.status(), 200);
+        Ok(resp.into_body().read_to_string()?)
+    };
+    let mempool_txids = || -> Result<HashSet<String>> {
+        let txids = get_json(rest_addr, "/mempool/txids")?;
+        Ok(txids
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|txid| txid.as_str().unwrap().to_string())
+            .collect())
+    };
+    let only = |txid: &str| -> HashSet<String> { std::iter::once(txid.to_string()).collect() };
+    // Who spends the coin, as the mempool view has it.
+    let coin_spender = || -> Result<Value> {
+        let spend = get_json(rest_addr, &format!("/tx/{}/outspend/{}", coin_txid, coin_vout))?;
+        assert_eq!(spend["spent"].as_bool(), Some(true));
+        Ok(spend["txid"].clone())
+    };
+    let is_known = |txid: &str| get(rest_addr, &format!("/tx/{}", txid)).is_ok();
+
+    let original = broadcast(&spend(&tester, &coin_txid, coin_vout, coin_value, 1_000)?)?;
+    assert_eq!(mempool_txids()?, only(&original));
+    assert_eq!(coin_spender()?, original.as_str());
+
+    // A replacement, and a replacement of the replacement, before any poll.
+    let first = broadcast(&spend(&tester, &coin_txid, coin_vout, coin_value, 5_000)?)?;
+    assert_eq!(mempool_txids()?, only(&first));
+    assert_eq!(coin_spender()?, first.as_str());
+    assert!(!is_known(&original));
+
+    let second = broadcast(&spend(&tester, &coin_txid, coin_vout, coin_value, 20_000)?)?;
+    assert_eq!(mempool_txids()?, only(&second));
+    assert_eq!(coin_spender()?, second.as_str());
+    assert!(!is_known(&first));
+
+    // A child and a grandchild of it, then a replacement that conflicts with
+    // all three.
+    let second_value = coin_value - Amount::from_sat(20_000);
+    let child = broadcast(&spend(&tester, &second, 0, second_value, 1_000)?)?;
+    let child_value = second_value - Amount::from_sat(1_000);
+    let grandchild = broadcast(&spend(&tester, &child, 0, child_value, 1_000)?)?;
+    let family: HashSet<String> = vec![second.clone(), child.clone(), grandchild.clone()]
+        .into_iter()
+        .collect();
+    assert_eq!(mempool_txids()?, family);
+
+    let third = broadcast(&spend(&tester, &coin_txid, coin_vout, coin_value, 100_000)?)?;
+    assert_eq!(mempool_txids()?, only(&third));
+    assert_eq!(coin_spender()?, third.as_str());
+    for replaced in [&second, &child, &grandchild].iter() {
+        assert!(!is_known(replaced.as_str()), "{} is still served", replaced);
+    }
+    let scripthash_txs = get_json(rest_addr, &format!("/address/{}/txs/mempool", dest))?;
+    assert_eq!(scripthash_txs.as_array().unwrap().len(), 1);
+    assert_eq!(scripthash_txs[0]["txid"].as_str(), Some(third.as_str()));
+
+    // The poll that follows finds the node's mempool as the view has it ...
+    tester.sync()?;
+    assert_eq!(mempool_txids()?, only(&third));
+    assert_eq!(coin_spender()?, third.as_str());
+
+    // ... and the block that confirms the last replacement empties it.
+    tester.mine()?;
+    assert!(mempool_txids()?.is_empty());
+    let status = get_json(rest_addr, &format!("/tx/{}/status", third))?;
+    assert_eq!(status["confirmed"].as_bool(), Some(true));
+    assert_eq!(coin_spender()?, third.as_str());
+    tester.sync()?;
+    assert!(mempool_txids()?.is_empty());
+
+    rest_handle.stop();
+    Ok(())
+}
+
 #[cfg(not(feature = "liquid"))]
 #[test]
 fn test_rest_reorg() -> Result<()> {

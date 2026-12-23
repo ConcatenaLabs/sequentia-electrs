@@ -37,6 +37,8 @@ pub struct Query {
     asset_db: Option<Arc<RwLock<AssetRegistry>>>,
     #[cfg(feature = "sequentia")]
     certifications: crate::elements::finality::CertificationCache,
+    #[cfg(feature = "sequentia")]
+    tip_anchor_check: crate::elements::finality::TipAnchorCheckCache,
 }
 
 impl Query {
@@ -85,14 +87,37 @@ impl Query {
         self.daemon.get_anchor_status()
     }
 
+    // SEQUENTIA: ask the node whether Bitcoin still holds the anchor of its
+    // tip, and keep the answer for the statuses to go by (elements/finality.rs).
+    // Called from the main loop after the index is brought up to the node's
+    // tip, never from a request. A chain whose headers carry no anchor has no
+    // such check, and its node is not asked; a node that cannot answer (an
+    // older one, or one whose chain has anchoring off) leaves the statuses as
+    // the headers alone give them.
+    #[cfg(feature = "sequentia")]
+    pub fn update_tip_anchor_check(&self) {
+        use crate::elements::finality;
+        let check = match self.chain.tip_anchor() {
+            Some(_) => match self.daemon.get_anchor_status() {
+                Ok(answer) => finality::tip_anchor_check_from_json(&answer),
+                Err(e) => {
+                    debug!("no anchor status from the node: {}", e);
+                    None
+                }
+            },
+            None => None,
+        };
+        self.tip_anchor_check.set(check);
+    }
+
     #[trace]
     pub fn broadcast_raw(&self, txhex: &str) -> Result<Txid> {
         let txid = self.daemon.broadcast_raw(txhex)?;
-        let _ = self
-            .mempool
-            .write()
-            .unwrap()
-            .add_by_txid(&self.daemon, txid);
+        // Index it right away. Whatever it replaces (Replace-By-Fee) is
+        // evicted with it; if this fails, the next poll indexes it.
+        if let Err(e) = Mempool::add_by_txid(&self.mempool, &self.daemon, txid) {
+            debug!("broadcast tx {} is not indexed yet: {}", txid, e);
+        }
         Ok(txid)
     }
 
@@ -151,12 +176,14 @@ impl Query {
             .or_else(|| self.mempool().lookup_raw_txn(txid))
     }
 
+    /// The outputs `outpoints` name, from the mempool or the chain. An
+    /// outpoint neither holds an output for is left out of the answer: a
+    /// transaction may spend an outpoint that no transaction made (a
+    /// consensus-special spend), and showing it must not fail.
     #[trace]
     pub fn lookup_txos(&self, outpoints: BTreeSet<OutPoint>) -> HashMap<OutPoint, TxOut> {
-        // the mempool lookup_txos() internally looks up confirmed txos as well
-        self.mempool()
-            .lookup_txos(outpoints)
-            .expect("failed loading txos")
+        // the mempool lookup internally looks up confirmed txos as well
+        self.mempool().lookup_available_txos(outpoints)
     }
 
     #[trace]
@@ -230,7 +257,11 @@ impl Query {
                 }
             },
         };
-        (finality::anchor_status(anchor, tip_anchor), certification)
+        let tip_check = self.tip_anchor_check.get();
+        (
+            finality::anchor_status(anchor, tip_anchor, tip_check.as_ref()),
+            certification,
+        )
     }
 
     // SEQUENTIA: a confirmed status with its block's anchor and certification.
@@ -333,6 +364,8 @@ impl Query {
             cached_relayfee: RwLock::new(None),
             #[cfg(feature = "sequentia")]
             certifications: crate::elements::finality::CertificationCache::new(),
+            #[cfg(feature = "sequentia")]
+            tip_anchor_check: crate::elements::finality::TipAnchorCheckCache::new(),
         }
     }
 

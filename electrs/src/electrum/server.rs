@@ -1,10 +1,11 @@
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bitcoin::hashes::{sha256, sha256d::Hash as Sha256dHash, Hash, HashEngine};
 use bitcoin::hex::DisplayHex;
@@ -21,15 +22,36 @@ use crate::chain::Txid;
 use crate::config::{Config, RpcLogging};
 use crate::electrum::{get_electrum_height, ProtocolVersion};
 use crate::errors::*;
-use crate::metrics::{Gauge, HistogramOpts, HistogramVec, MetricOpts, Metrics};
+use crate::metrics::{Counter, Gauge, HistogramOpts, HistogramVec, MetricOpts, Metrics};
 use crate::new_index::{Query, Utxo};
 use crate::util::electrum_merkle::{get_header_merkle_proof, get_id_from_pos, get_tx_merkle_proof};
-use crate::util::{create_socket, spawn_thread, BlockId, BoolThen, Channel, FullHash, HeaderEntry};
+use crate::util::{
+    create_socket, spawn_thread, try_spawn_thread, BlockId, BoolThen, Channel, FullHash,
+    HeaderEntry,
+};
 
 const ELECTRS_VERSION: &str = env!("CARGO_PKG_VERSION");
 const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::new(1, 4);
 const MAX_HEADERS: usize = 2016;
 const MAX_ARRAY_BATCH: usize = 20;
+
+/// The longest request line a client may send, its newline not counted. The
+/// largest legitimate request is a transaction to broadcast, in hex; a client
+/// that sends more without a newline is disconnected instead of having the
+/// line buffered without end.
+const MAX_ELECTRUM_LINE_BYTES: usize = 1024 * 1024;
+/// A client that sends nothing for this long is disconnected. Electrum clients
+/// ping (`server.ping`) every few minutes to keep a connection open, and other
+/// Electrum servers close an idle session after the same ten minutes.
+const ELECTRUM_READ_TIMEOUT: Duration = Duration::from_secs(600);
+/// A client that takes none of what it is sent for this long is disconnected,
+/// so that one that stops reading does not hold its connection for good.
+const ELECTRUM_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
+/// The most connections served at once; each takes two threads. Those past it
+/// are closed as they are accepted.
+const MAX_ELECTRUM_CONNECTIONS: usize = 1024;
+/// How often, at most, refused connections are reported.
+const REFUSED_LOG_INTERVAL: Duration = Duration::from_secs(10);
 
 #[cfg(feature = "electrum-discovery")]
 use crate::electrum::{DiscoveryManager, ServerFeatures};
@@ -715,10 +737,15 @@ impl Connection {
     #[trace]
     fn parse_requests(mut reader: BufReader<TcpStream>, tx: &SyncSender<Message>) -> Result<()> {
         loop {
-            let mut line = Vec::<u8>::new();
-            reader
-                .read_until(b'\n', &mut line)
-                .chain_err(|| "failed to read a request")?;
+            let line = match read_request_line(&mut reader, MAX_ELECTRUM_LINE_BYTES) {
+                Ok(line) => line,
+                // Nothing came within ELECTRUM_READ_TIMEOUT: an idle client.
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                    debug!("closing idle connection: {}", e);
+                    return Ok(());
+                }
+                Err(e) => return Err(e).chain_err(|| "failed to read a request"),
+            };
             if line.is_empty() {
                 return Ok(());
             } else {
@@ -747,12 +774,28 @@ impl Connection {
     }
 
     pub fn run(mut self, receiver: Receiver<Message>) {
+        // A connection takes a second descriptor and a second thread; when the
+        // system has none to give, this connection is closed and the rest go on.
+        let sender = self.sender.clone();
+        let child = self
+            .stream
+            .try_clone()
+            .map(BufReader::new)
+            .and_then(|reader| {
+                try_spawn_thread("reader", || Connection::reader_thread(reader, sender))
+            });
+        let child = match child {
+            Ok(child) => child,
+            Err(e) => {
+                warn!("[{}] cannot serve connection: {}", self.addr, e);
+                let _ = self.stream.shutdown(Shutdown::Both);
+                return;
+            }
+        };
+
         self.stats.clients.inc();
         conditionally_log_rpc_event!(self, json!({ "event": "connection_established" }));
 
-        let reader = BufReader::new(self.stream.try_clone().expect("failed to clone TcpStream"));
-        let sender = self.sender.clone();
-        let child = spawn_thread("reader", || Connection::reader_thread(reader, sender));
         if let Err(e) = self.handle_replies(receiver) {
             if is_disconnect(&e) {
                 // client went away mid-exchange (broken pipe / reset) — not actionable
@@ -780,6 +823,68 @@ impl Connection {
     }
 }
 
+/// Read one request line, its newline included, of at most `max` bytes before
+/// the newline. An empty line is the end of the stream; a longer line is an
+/// error, found without buffering more than `max` bytes of it.
+fn read_request_line<R: BufRead>(reader: &mut R, max: usize) -> io::Result<Vec<u8>> {
+    let mut line = Vec::new();
+    reader
+        .by_ref()
+        .take(max as u64 + 1)
+        .read_until(b'\n', &mut line)?;
+    if line.len() > max && line.last() != Some(&b'\n') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("request line is longer than {} bytes", max),
+        ));
+    }
+    Ok(line)
+}
+
+/// The connections being served, counted so that no more than `max` are.
+#[derive(Clone)]
+struct ConnectionLimiter {
+    active: Arc<AtomicUsize>,
+    max: usize,
+}
+
+/// One of the limiter's places, given back when dropped.
+struct ConnectionSlot(Arc<AtomicUsize>);
+
+impl ConnectionLimiter {
+    fn new(max: usize) -> Self {
+        ConnectionLimiter {
+            active: Arc::new(AtomicUsize::new(0)),
+            max,
+        }
+    }
+
+    /// A place for one more connection, or None when `max` are being served.
+    fn try_acquire(&self) -> Option<ConnectionSlot> {
+        self.active
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+                (active < self.max).then(|| active + 1)
+            })
+            .ok()
+            .map(|_| ConnectionSlot(Arc::clone(&self.active)))
+    }
+}
+
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Set a new connection up: blocking, and with the timeouts that end one whose
+/// client goes quiet or stops reading.
+fn configure_stream(stream: &TcpStream) -> io::Result<()> {
+    stream.set_nonblocking(false)?;
+    stream.set_nodelay(true)?;
+    stream.set_read_timeout(Some(ELECTRUM_READ_TIMEOUT))?;
+    stream.set_write_timeout(Some(ELECTRUM_WRITE_TIMEOUT))
+}
+
 /// True if the error chain is rooted in a client disconnect (broken pipe /
 /// connection reset / aborted), which is expected and shouldn't be logged as ERROR.
 fn is_disconnect(err: &Error) -> bool {
@@ -789,7 +894,13 @@ fn is_disconnect(err: &Error) -> bool {
         if let Some(io_err) = e.downcast_ref::<std::io::Error>() {
             if matches!(
                 io_err.kind(),
-                BrokenPipe | ConnectionReset | ConnectionAborted | UnexpectedEof
+                BrokenPipe
+                    | ConnectionReset
+                    | ConnectionAborted
+                    | UnexpectedEof
+                    // a client that stopped reading (ELECTRUM_WRITE_TIMEOUT)
+                    | WouldBlock
+                    | TimedOut
             ) {
                 return true;
             }
@@ -832,6 +943,9 @@ pub enum Notification {
     Exit,
 }
 
+/// A connection the acceptor passes on, with its place among those served.
+type AcceptedConnection = (TcpStream, SocketAddr, ConnectionSlot);
+
 pub struct RPC {
     notification: Sender<Notification>,
     server: Option<thread::JoinHandle<()>>, // so we can join the server while dropping this ojbect
@@ -847,7 +961,7 @@ impl RPC {
     fn start_notifier(
         notification: Channel<Notification>,
         senders: Arc<Mutex<Vec<SyncSender<Message>>>>,
-        acceptor: Sender<Option<(TcpStream, SocketAddr)>>,
+        acceptor: Sender<Option<AcceptedConnection>>,
     ) {
         spawn_thread("notification", move || {
             for msg in notification.receiver().iter() {
@@ -874,7 +988,7 @@ impl RPC {
         });
     }
 
-    fn start_acceptor(addr: SocketAddr) -> Channel<Option<(TcpStream, SocketAddr)>> {
+    fn start_acceptor(addr: SocketAddr, refused: Counter) -> Channel<Option<AcceptedConnection>> {
         let chan = Channel::unbounded();
         let acceptor = chan.sender();
         spawn_thread("acceptor", move || {
@@ -884,15 +998,45 @@ impl RPC {
                 .set_nonblocking(false)
                 .expect("cannot set nonblocking to false");
             let listener = TcpListener::from(socket);
+            let limiter = ConnectionLimiter::new(MAX_ELECTRUM_CONNECTIONS);
+            // Refusals since the last report, and when that was.
+            let mut unreported = 0u64;
+            let mut last_report: Option<Instant> = None;
 
             info!("Electrum RPC server running on {}", addr);
             loop {
-                let (stream, addr) = listener.accept().expect("accept failed");
-                stream
-                    .set_nonblocking(false)
-                    .expect("failed to set connection as blocking");
-                stream.set_nodelay(true).expect("failed to set TCP_NODELAY");
-                if acceptor.send(Some((stream, addr))).is_err() {
+                let (stream, addr) = match listener.accept() {
+                    Ok(accepted) => accepted,
+                    Err(e) => {
+                        // Out of descriptors, or a connection reset before it
+                        // was accepted: wait for the first to pass and go on.
+                        warn!("failed to accept an Electrum connection: {}", e);
+                        thread::sleep(Duration::from_millis(100));
+                        continue;
+                    }
+                };
+                let slot = match limiter.try_acquire() {
+                    Some(slot) => slot,
+                    None => {
+                        // Closed by dropping it, without a thread of its own.
+                        refused.inc();
+                        unreported += 1;
+                        if last_report.map_or(true, |at| at.elapsed() >= REFUSED_LOG_INTERVAL) {
+                            warn!(
+                                "refused {} Electrum connections (last from {}): {} are being served",
+                                unreported, addr, MAX_ELECTRUM_CONNECTIONS
+                            );
+                            unreported = 0;
+                            last_report = Some(Instant::now());
+                        }
+                        continue;
+                    }
+                };
+                if let Err(e) = configure_stream(&stream) {
+                    debug!("[{}] failed to set up connection: {}", addr, e);
+                    continue;
+                }
+                if acceptor.send(Some((stream, addr, slot))).is_err() {
                     break; // receiver dropped, server is shutting down
                 }
             }
@@ -919,6 +1063,10 @@ impl RPC {
         });
         stats.clients.set(0);
         stats.subscriptions.set(0);
+        let refused = metrics.counter(MetricOpts::new(
+            "electrum_refused_connections",
+            "# of Electrum connections refused for being over the limit",
+        ));
 
         let notification = Channel::unbounded();
 
@@ -954,13 +1102,13 @@ impl RPC {
             server: Some(spawn_thread("rpc", move || {
                 let senders = Arc::new(Mutex::new(Vec::<SyncSender<Message>>::new()));
 
-                let acceptor = RPC::start_acceptor(rpc_addr);
+                let acceptor = RPC::start_acceptor(rpc_addr, refused);
                 RPC::start_notifier(notification, senders.clone(), acceptor.sender());
 
                 let mut threads = HashMap::new();
                 let (garbage_sender, garbage_receiver) = crossbeam_channel::unbounded();
 
-                while let Some((stream, addr)) = acceptor.receiver().recv().unwrap() {
+                while let Some((stream, addr, slot)) = acceptor.receiver().recv().unwrap() {
                     // explicitly scope the shadowed variables for the new thread
                     let query = Arc::clone(&query);
                     let stats = Arc::clone(&stats);
@@ -974,7 +1122,9 @@ impl RPC {
 
                     let salt = salt_rwlock.read().unwrap().clone();
 
-                    let spawned = spawn_thread("peer", move || {
+                    let spawned = try_spawn_thread("peer", move || {
+                        // Held for as long as the connection is served.
+                        let _slot = slot;
                         debug!("[{}] connected peer", addr);
                         let conn = Connection::new(
                             query,
@@ -992,6 +1142,15 @@ impl RPC {
                         debug!("[{}] disconnected peer", addr);
                         let _ = garbage_sender.send(std::thread::current().id());
                     });
+                    // No thread to serve it with: the connection is dropped,
+                    // which closes it and gives its place back.
+                    let spawned = match spawned {
+                        Ok(spawned) => spawned,
+                        Err(e) => {
+                            warn!("[{}] cannot serve connection: {}", addr, e);
+                            continue;
+                        }
+                    };
 
                     trace!("[{}] spawned {:?}", addr, spawned.thread().id());
                     threads.insert(spawned.thread().id(), spawned);
@@ -1041,6 +1200,104 @@ impl Drop for RPC {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_read_request_line_is_bounded() {
+        use std::io::Cursor;
+
+        // Lines of any length up to the limit, each with its newline.
+        let mut input = Cursor::new(b"{\"id\":1}\n\n12345678\nrest".to_vec());
+        assert_eq!(read_request_line(&mut input, 8).unwrap(), b"{\"id\":1}\n");
+        assert_eq!(read_request_line(&mut input, 8).unwrap(), b"\n");
+        assert_eq!(read_request_line(&mut input, 8).unwrap(), b"12345678\n");
+        // The stream ends: what came without a newline, then nothing.
+        assert_eq!(read_request_line(&mut input, 8).unwrap(), b"rest");
+        assert!(read_request_line(&mut input, 8).unwrap().is_empty());
+
+        // One byte too many before the newline.
+        let mut input = Cursor::new(b"123456789\n".to_vec());
+        let err = read_request_line(&mut input, 8).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // A stream that never sends a newline is given up on after the limit,
+        // with no more than that read from it.
+        let mut endless = io::repeat(b'a').take(1 << 40);
+        let mut reader = BufReader::with_capacity(64, &mut endless);
+        let err = read_request_line(&mut reader, MAX_ELECTRUM_LINE_BYTES).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        drop(reader);
+        let read = (1u64 << 40) - endless.limit();
+        assert!(read <= MAX_ELECTRUM_LINE_BYTES as u64 + 1 + 64, "{} bytes read", read);
+    }
+
+    #[test]
+    fn test_connection_limiter_caps_and_frees() {
+        let limiter = ConnectionLimiter::new(2);
+        let first = limiter.try_acquire().expect("first connection");
+        let second = limiter.try_acquire().expect("second connection");
+        assert!(limiter.try_acquire().is_none());
+        assert!(limiter.try_acquire().is_none());
+
+        // A connection that ends frees its place, on whatever thread it ends.
+        thread::spawn(move || drop(first)).join().unwrap();
+        let third = limiter.try_acquire().expect("a place was freed");
+        assert!(limiter.try_acquire().is_none());
+
+        drop((second, third));
+        assert_eq!(limiter.active.load(Ordering::Acquire), 0);
+
+        // Many threads asking at once never get more than the limit.
+        let limiter = ConnectionLimiter::new(8);
+        let held: Vec<_> = (0..32)
+            .map(|_| {
+                let limiter = limiter.clone();
+                thread::spawn(move || limiter.try_acquire())
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .filter_map(|t| t.join().unwrap())
+            .collect();
+        assert_eq!(held.len(), 8);
+    }
+
+    #[test]
+    fn test_idle_and_oversized_connections_are_closed() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // A client that sends a line longer than the limit, never ending it.
+        let client = thread::spawn(move || {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            let chunk = vec![b'a'; 64 * 1024];
+            // The server stops reading and closes; the writes then fail.
+            for _ in 0..(4 * MAX_ELECTRUM_LINE_BYTES / chunk.len()) {
+                if stream.write_all(&chunk).is_err() {
+                    break;
+                }
+            }
+        });
+        let (stream, _) = listener.accept().unwrap();
+        configure_stream(&stream).unwrap();
+        assert_eq!(stream.read_timeout().unwrap(), Some(ELECTRUM_READ_TIMEOUT));
+        assert_eq!(stream.write_timeout().unwrap(), Some(ELECTRUM_WRITE_TIMEOUT));
+        let (tx, rx) = mpsc::sync_channel(10);
+        let result = Connection::reader_thread(BufReader::new(stream), tx);
+        assert!(result.is_err(), "an oversized line is an error");
+        assert!(matches!(rx.recv().unwrap(), Message::Done));
+        client.join().unwrap();
+
+        // A client that connects and sends nothing: the read times out and the
+        // connection is closed, without an error.
+        let client = TcpStream::connect(addr).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let (tx, rx) = mpsc::sync_channel(10);
+        Connection::reader_thread(BufReader::new(stream), tx).unwrap();
+        assert!(matches!(rx.recv().unwrap(), Message::Done));
+        drop(client);
+    }
 
     #[test]
     fn test_hash_ip_with_salt() {

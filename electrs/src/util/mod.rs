@@ -5,6 +5,9 @@ mod transaction;
 pub mod bincode;
 pub mod electrum_merkle;
 pub mod fees;
+// Used by the contracts decoder alone.
+#[cfg(feature = "sequentia")]
+pub mod lru;
 
 pub use self::block::{
     BlockHeaderMeta, BlockId, BlockMeta, BlockStatus, HeaderEntry, HeaderList, DEFAULT_BLOCKHASH,
@@ -94,10 +97,19 @@ where
     F: Send + 'static,
     T: Send + 'static,
 {
-    thread::Builder::new()
-        .name(name.to_owned())
-        .spawn(f)
-        .unwrap()
+    try_spawn_thread(name, f).unwrap()
+}
+
+/// Like `spawn_thread`, for a thread the process can do without (one serving
+/// a single connection): when the system has no thread to give, the caller is
+/// told instead of the process going down.
+pub fn try_spawn_thread<F, T>(name: &str, f: F) -> std::io::Result<thread::JoinHandle<T>>
+where
+    F: FnOnce() -> T,
+    F: Send + 'static,
+    T: Send + 'static,
+{
+    thread::Builder::new().name(name.to_owned()).spawn(f)
 }
 
 // Similar to https://doc.rust-lang.org/std/primitive.bool.html#method.then (nightly only),

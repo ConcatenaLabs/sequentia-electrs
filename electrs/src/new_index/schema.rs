@@ -522,7 +522,7 @@ impl Indexer {
             // existed as real transactions, and the strict lookup made the
             // indexer panic on the whole chain. Missing prevouts are skipped
             // here and their spending links are not indexed (there is no
-            // funding row to link); queries keep the strict lookup.
+            // funding row to link); queries skip them too.
             lookup_txos_tolerant(&self.store.txstore_db, get_previous_txos(blocks))
         };
         let rows = {
@@ -1049,10 +1049,17 @@ impl ChainQuery {
     // (None for a block that is not, or a chain without anchors), and the
     // newest block's, read from the in-memory headers.
     #[cfg(feature = "sequentia")]
-    pub fn anchors(&self, hash: &BlockHash) -> (Option<(u32, BlockHash)>, Option<u32>) {
+    pub fn anchors(&self, hash: &BlockHash) -> (Option<(u32, BlockHash)>, Option<(u32, BlockHash)>) {
         let headers = self.store.indexed_headers.read().unwrap();
         let of = |h: &BlockHash| headers.header_by_blockhash(h).and_then(|e| e.header().bitcoin_anchor);
-        (of(hash), of(headers.tip()).map(|(height, _)| height))
+        (of(hash), of(headers.tip()))
+    }
+
+    // SEQUENTIA: the newest indexed block's Bitcoin anchor.
+    #[cfg(feature = "sequentia")]
+    pub fn tip_anchor(&self) -> Option<(u32, BlockHash)> {
+        let headers = self.store.indexed_headers.read().unwrap();
+        headers.header_by_blockhash(headers.tip()).and_then(|e| e.header().bitcoin_anchor)
     }
 
     pub fn best_header(&self) -> HeaderEntry {
@@ -1126,6 +1133,15 @@ impl ChainQuery {
     pub fn lookup_txos(&self, outpoints: BTreeSet<OutPoint>) -> Result<HashMap<OutPoint, TxOut>> {
         let _timer = self.start_timer("lookup_txos");
         lookup_txos(&self.store.txstore_db, outpoints)
+    }
+
+    /// Like `lookup_txos`, leaving out the outpoints the index holds no
+    /// output for instead of failing. For answering requests: a transaction
+    /// may spend an outpoint that no transaction made (see
+    /// `lookup_txos_tolerant`), and asking about it must not fail.
+    pub fn lookup_available_txos(&self, outpoints: BTreeSet<OutPoint>) -> HashMap<OutPoint, TxOut> {
+        let _timer = self.start_timer("lookup_txos");
+        lookup_available_txos(&self.store.txstore_db, &outpoints)
     }
 
     pub fn lookup_spend(&self, outpoint: &OutPoint) -> Option<SpendingInput> {
@@ -1326,27 +1342,34 @@ fn lookup_txos(txstore_db: &DB, outpoints: BTreeSet<OutPoint>) -> Result<HashMap
         .collect()
 }
 
-// SEQUENTIA: like lookup_txos but missing outpoints are skipped with a warning
-// instead of failing the whole batch. Used ONLY by the indexer (_index): the
-// treasury UTXO-recovery transaction spends phantom outpoints under a
-// consensus special-case, and those have no funding row to link.
-fn lookup_txos_tolerant(txstore_db: &DB, outpoints: BTreeSet<OutPoint>) -> HashMap<OutPoint, TxOut> {
+// The outputs among `outpoints` that the txstore holds; the others are left out.
+fn lookup_available_txos(txstore_db: &DB, outpoints: &BTreeSet<OutPoint>) -> HashMap<OutPoint, TxOut> {
     let keys = outpoints.iter().map(TxOutRow::key).collect::<Vec<_>>();
     txstore_db
         .multi_get(keys)
         .into_iter()
         .zip(outpoints)
-        .filter_map(|(res, outpoint)| match res.unwrap() {
-            Some(txo) => Some((outpoint, deserialize(&txo).expect("failed to parse TxOut"))),
-            None => {
-                warn!(
-                    "missing previous txo {} (consensus-special spend); skipping its spending link",
-                    outpoint
-                );
-                None
-            }
+        .filter_map(|(res, outpoint)| {
+            let txo = res.unwrap()?;
+            Some((*outpoint, deserialize(&txo).expect("failed to parse TxOut")))
         })
         .collect()
+}
+
+// SEQUENTIA: like lookup_txos but missing outpoints are skipped with a warning
+// instead of failing the whole batch. Used by the indexer (_index): the
+// treasury UTXO-recovery transaction spends phantom outpoints under a
+// consensus special-case, and those have no funding row to link. Requests go
+// through lookup_available_txos, which skips them without the warning.
+fn lookup_txos_tolerant(txstore_db: &DB, outpoints: BTreeSet<OutPoint>) -> HashMap<OutPoint, TxOut> {
+    let txos = lookup_available_txos(txstore_db, &outpoints);
+    for outpoint in outpoints.iter().filter(|o| !txos.contains_key(o)) {
+        warn!(
+            "missing previous txo {} (consensus-special spend); skipping its spending link",
+            outpoint
+        );
+    }
+    txos
 }
 
 fn lookup_txo(txstore_db: &DB, outpoint: &OutPoint) -> Option<TxOut> {
@@ -2041,6 +2064,52 @@ pub mod bench {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A transaction may spend an outpoint the index holds no output for (a
+    // consensus-special spend). The strict lookup reports it; the lookups the
+    // indexer and the requests use answer with the outputs that are there.
+    #[test]
+    fn test_lookup_txos_with_a_missing_prevout() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open_test(dir.path());
+
+        let txout: TxOut = {
+            let spk: Script = vec![0x51].into();
+            #[cfg(not(feature = "liquid"))]
+            let txout = TxOut {
+                value: bitcoin::Amount::from_sat(5_000),
+                script_pubkey: spk,
+            };
+            #[cfg(feature = "liquid")]
+            let txout = TxOut {
+                value: confidential::Value::Explicit(5_000),
+                script_pubkey: spk,
+                ..Default::default()
+            };
+            txout
+        };
+        let funding_txid: Txid = deserialize(&[7u8; 32]).unwrap();
+        let phantom_txid: Txid = deserialize(&[9u8; 32]).unwrap();
+        let held = OutPoint::new(funding_txid, 1);
+        let phantom = OutPoint::new(phantom_txid, 0);
+        db.write_rows(
+            vec![TxOutRow::new(&full_hash(&funding_txid[..]), 1, &txout).into_row()],
+            DBFlush::Enable,
+        );
+        let outpoints: BTreeSet<OutPoint> = vec![held, phantom].into_iter().collect();
+
+        let available = lookup_available_txos(&db, &outpoints);
+        assert_eq!(available.len(), 1);
+        assert_eq!(available.get(&held), Some(&txout));
+
+        assert_eq!(lookup_txos_tolerant(&db, outpoints.clone()), available);
+
+        let err = lookup_txos(&db, outpoints).unwrap_err();
+        assert!(err.to_string().contains("missing txo"), "{}", err);
+
+        // Nothing asked, nothing found.
+        assert!(lookup_available_txos(&db, &BTreeSet::new()).is_empty());
+    }
 
     #[test]
     fn test_compute_script_hash_p2pkh() {

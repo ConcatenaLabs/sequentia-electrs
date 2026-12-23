@@ -364,8 +364,22 @@ impl Templates {
     }
 }
 
+/// How long the registry is given to accept a connection, and to answer a
+/// request in full. A registry that stops answering must not hold the thread
+/// that keeps the templates in step for good.
+const REGISTRY_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const REGISTRY_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+lazy_static! {
+    static ref REGISTRY_AGENT: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_connect(Some(REGISTRY_CONNECT_TIMEOUT))
+        .timeout_global(Some(REGISTRY_REQUEST_TIMEOUT))
+        .build()
+        .new_agent();
+}
+
 fn http_get(url: &str) -> Result<String, String> {
-    let mut resp = ureq::get(url).call().map_err(|e| format!("{}: {}", url, e))?;
+    let mut resp = REGISTRY_AGENT.get(url).call().map_err(|e| format!("{}: {}", url, e))?;
     resp.body_mut()
         .with_config()
         .limit(16 * 1024 * 1024)
@@ -1051,10 +1065,16 @@ fn slot_candidates(
     out
 }
 
-const MAX_SUCCESSOR_TRIES: usize = 40_000;
+/// The most output scripts recomputed in search of successors for one
+/// transaction, all its inputs together. Each try rebuilds a taproot tree, and
+/// a transaction may have any number of contract inputs, so the bound is the
+/// transaction's and not each input's.
+pub const MAX_TX_SUCCESSOR_TRIES: usize = 2_000;
 
 /// For each output of `tx` that continues the decoded input's contract: the
-/// output index and the slots it holds.
+/// output index and the slots it holds. `tries` is what is left of the
+/// transaction's MAX_TX_SUCCESSOR_TRIES; a search it does not cover is not
+/// begun, and the successors it would have found are not reported.
 pub fn successors(
     tx: &Transaction,
     vin: usize,
@@ -1062,6 +1082,7 @@ pub fn successors(
     params: &BTreeMap<String, String>,
     slots: &BTreeMap<String, String>,
     witness: &BTreeMap<String, SimValue>,
+    tries: &mut usize,
 ) -> Vec<(usize, BTreeMap<String, String>, &'static str)> {
     let spks: HashMap<String, Vec<usize>> = tx.output.iter().enumerate().fold(HashMap::new(), |mut m, (i, o)| {
         if is_p2tr(o.script_pubkey.as_bytes()) {
@@ -1070,9 +1091,10 @@ pub fn successors(
         m
     });
     let mut out = Vec::new();
-    if spks.is_empty() {
+    if spks.is_empty() || *tries == 0 {
         return out;
     }
+    *tries -= 1;
     if let Ok(same) = t.model.derive(params, slots) {
         for i in spks.get(&same.script_pubkey).cloned().unwrap_or_default() {
             out.push((i, slots.clone(), "same"));
@@ -1091,10 +1113,11 @@ pub fn successors(
         .iter()
         .map(|p| slot_candidates(p, slots.get(&p.name).map(String::as_str).unwrap_or(""), tx, vin, &words))
         .collect();
-    let total: usize = cands.iter().map(Vec::len).product();
-    if total == 0 || total > MAX_SUCCESSOR_TRIES {
+    let total = cands.iter().fold(1usize, |total, c| total.saturating_mul(c.len()));
+    if total == 0 || total > *tries {
         return out;
     }
+    *tries -= total;
     let mut idx = vec![0usize; cands.len()];
     for _ in 0..total {
         let s: BTreeMap<String, String> =
@@ -1149,6 +1172,7 @@ fn named_values(t: &KnownTemplate, tx: &Transaction, vin: usize) -> BTreeMap<Str
 pub fn decode_tx(tx: &Transaction, prevouts: &[Option<TxOut>], rules: ChainRules) -> Json {
     let mut inputs = Vec::new();
     let mut outputs: Vec<Json> = vec![Json::Null; tx.output.len()];
+    let mut tries = MAX_TX_SUCCESSOR_TRIES;
     for vin in 0..tx.input.len() {
         let d = match prevouts.get(vin).and_then(|p| p.as_ref()) {
             Some(p) => decode_input(tx, vin, p, rules),
@@ -1164,7 +1188,7 @@ pub fn decode_tx(tx: &Transaction, prevouts: &[Option<TxOut>], rules: ChainRules
         let mut j = d.json;
         if let Some((t, params, slots, uses_2k)) = &d.instance {
             let named = named_values(t, tx, vin);
-            let found = successors(tx, vin, t, params, slots, &named);
+            let found = successors(tx, vin, t, params, slots, &named, &mut tries);
             let mut succ = Vec::new();
             for (vout, s, how) in &found {
                 let state: Vec<Json> = t.model.slots.iter().filter_map(|p| Some(value_json(p, s.get(&p.name)?))).collect();
@@ -1377,6 +1401,49 @@ mod tests {
             assert!(i["witness"].as_array().unwrap().iter().any(|w| w["name"] == "PATH" && w["selects_path"] == true));
         }
 
+        // The search for a successor is bounded: a partial repay's is found
+        // by recomputing the output from candidate states ...
+        let f = &vault[1];
+        let d = decode_input(&f.tx, 0, f.prevouts[0].as_ref().unwrap(), RULES).unwrap();
+        let (t, params, slots, _) = d.instance.unwrap();
+        let named = named_values(&t, &f.tx, 0);
+        let search = |tries: &mut usize| successors(&f.tx, 0, &t, &params, &slots, &named, tries);
+        let mut tries = MAX_TX_SUCCESSOR_TRIES;
+        let found = search(&mut tries);
+        assert_eq!(found.iter().map(|(vout, _, how)| (*vout, *how)).collect::<Vec<_>>(), vec![(0, "recomputed")]);
+        let used = MAX_TX_SUCCESSOR_TRIES - tries;
+        assert!(used > 1 && used < MAX_TX_SUCCESSOR_TRIES, "{} tries", used);
+        // ... which exactly that many tries cover ...
+        let mut tries = used;
+        assert_eq!(search(&mut tries).len(), 1);
+        assert_eq!(tries, 0);
+        // ... and one fewer does not: the search is not begun (only the look
+        // for the input's own script was made), and nothing is looked for
+        // once none are left.
+        let mut tries = used - 1;
+        assert!(search(&mut tries).is_empty());
+        assert_eq!(tries, used - 2);
+        let mut tries = 0;
+        assert!(search(&mut tries).is_empty());
+        // The bound is the transaction's: with the same input over and over,
+        // the first ones' successors are found, and once what is left does
+        // not cover another search, the later ones' are not.
+        let covered = MAX_TX_SUCCESSOR_TRIES / used;
+        let mut many = f.tx.clone();
+        many.input = vec![f.tx.input[0].clone(); covered + 2];
+        let j = decode_tx(&many, &vec![f.prevouts[0].clone(); covered + 2], RULES);
+        for (vin, i) in j["inputs"].as_array().unwrap().iter().enumerate() {
+            assert_eq!(i["template"]["name"], "pignus/vault");
+            assert_eq!(i["recomputed"], true);
+            let successors = i["successors"].as_array().unwrap();
+            if vin < covered {
+                assert_eq!(successors.len(), 1, "input {}", vin);
+                assert_eq!(successors[0]["how"], "recomputed");
+            } else {
+                assert!(successors.is_empty(), "input {}", vin);
+            }
+        }
+
         // The pool split: the table hash the program computes from the rows
         // is derived, and the output recomputes from it.
         let pool = fixtures("pool_split.json");
@@ -1445,13 +1512,14 @@ pub mod api {
     use super::*;
     use crate::chain::{OutPoint, Txid};
     use crate::new_index::Query;
+    use crate::util::lru::LruCache;
     use elements::encode::{deserialize, serialize};
     use std::sync::Mutex;
 
     /// The most spends one page of `/contracts/:leaf_id/spends` answers.
     pub const MAX_PAGE: usize = 1000;
-    /// The most spends of one leaf an instance page reads, a page at a time;
-    /// past it the answer says it is `truncated`.
+    /// The most spends an instance page reads, a page at a time, over the
+    /// instance's leaves together; past it the answer says it is `truncated`.
     pub const MAX_INSTANCE_SPENDS: usize = 100_000;
 
     /// A position in a leaf's spends: the height, txid (internal byte order)
@@ -1480,16 +1548,23 @@ pub mod api {
         ChainRules::for_height(genesis.as_deref(), height)
     }
 
+    /// The output each input spends, read as outputs: the transactions that
+    /// made them are not loaded. None for an input that spends none here (a
+    /// coinbase, a peg-in) or whose output is not known.
     fn prevouts(query: &Query, tx: &Transaction) -> Vec<Option<TxOut>> {
+        let spends_here = |i: &elements::TxIn| !i.is_coinbase() && !i.is_pegin;
+        let txos = query.lookup_txos(tx.input.iter().filter(|i| spends_here(*i)).map(|i| i.previous_output).collect());
         tx.input
             .iter()
-            .map(|i| {
-                if i.is_coinbase() || i.is_pegin {
-                    return None;
-                }
-                query.lookup_txn(&i.previous_output.txid)?.output.get(i.previous_output.vout as usize).cloned()
-            })
+            .map(|i| if spends_here(i) { txos.get(&i.previous_output).cloned() } else { None })
             .collect()
+    }
+
+    /// The script of the output `outpoint` names, when it is known.
+    fn spent_script(query: &Query, outpoint: &OutPoint) -> Option<String> {
+        let mut outpoints = std::collections::BTreeSet::new();
+        outpoints.insert(*outpoint);
+        query.lookup_txos(outpoints).get(outpoint).map(|o| hex(o.script_pubkey.as_bytes()))
     }
 
     fn status(query: &Query, txid: &Txid) -> Json {
@@ -1499,10 +1574,17 @@ pub mod api {
         }
     }
 
+    /// The most decoded transactions kept, and the most bytes of transaction
+    /// they were decoded from (what is kept of one grows with its size). Past
+    /// either, the ones asked for least recently go.
+    const MAX_CACHE: usize = 20_000;
+    const MAX_CACHE_TX_BYTES: usize = 128 * 1024 * 1024;
+
     lazy_static! {
         // Decoded transactions, by txid and the number of templates held when
         // they were decoded (a new template may name more).
-        static ref CACHE: Mutex<HashMap<(Txid, usize), Arc<Json>>> = Mutex::new(HashMap::new());
+        static ref CACHE: Mutex<LruCache<(Txid, usize), Arc<Json>>> =
+            Mutex::new(LruCache::new(MAX_CACHE, MAX_CACHE_TX_BYTES));
     }
 
     /// `GET /tx/:txid/contracts`
@@ -1516,11 +1598,7 @@ pub mod api {
         let mut j = decode_tx(&tx, &prevouts(query, &tx), rules(query, height));
         j["txid"] = json!(txid.to_string());
         let j = Arc::new(j);
-        let mut cache = CACHE.lock().unwrap();
-        if cache.len() > 20_000 {
-            cache.clear();
-        }
-        cache.insert((*txid, held), j.clone());
+        CACHE.lock().unwrap().insert((*txid, held), j.clone(), serialize(&tx).len());
         Some(j)
     }
 
@@ -1589,17 +1667,15 @@ pub mod api {
         // page of them.
         let mempool = query.mempool();
         let mut unconfirmed = 0;
-        for txid in mempool.txids() {
+        for (txid, tx) in mempool.txs() {
             if unconfirmed >= MAX_PAGE {
                 break;
             }
-            if let Some(tx) = mempool.lookup_txn(txid) {
-                for (vin, i) in tx.input.iter().enumerate() {
-                    if let Some(l) = revealed_leaf(&i.witness.script_witness) {
-                        if l.leaf_id() == *leaf_id {
-                            out.push((*txid, vin as u32, None));
-                            unconfirmed += 1;
-                        }
+            for (vin, i) in tx.input.iter().enumerate() {
+                if let Some(l) = revealed_leaf(&i.witness.script_witness) {
+                    if l.leaf_id() == *leaf_id {
+                        out.push((*txid, vin as u32, None));
+                        unconfirmed += 1;
                     }
                 }
             }
@@ -1677,37 +1753,54 @@ pub mod api {
         let mut ids: Vec<[u8; 32]> = vec![*leaf_id];
         let mut spks: HashSet<String> = HashSet::new();
         let mut truncated = false;
+        let mut room = MAX_INSTANCE_SPENDS;
         let mut i = 0;
         while i < ids.len() {
             let id = ids[i];
             i += 1;
-            let (spends, more) = all_leaf_spends(query, &id, MAX_INSTANCE_SPENDS);
+            if room == 0 {
+                truncated = true;
+                break;
+            }
+            let (spends, more) = all_leaf_spends(query, &id, room);
             truncated |= more;
+            room = room.saturating_sub(spends.len());
             for (txid, vin, _) in spends {
-                let d = match tx_contracts(query, &txid) {
-                    Some(d) => d,
-                    None => continue,
+                // The instance's own leaf is every instance's of its template,
+                // so most of its spends are another's: those are told apart by
+                // what was decoded of them (kept from one request to the
+                // next), before the transaction or the output it spends is
+                // read. A tapscript leaf's spend is the instance's when its
+                // coin is one of the instance's states, which is settled from
+                // the output it spends, before it is decoded.
+                let primary = id == *leaf_id;
+                let d = if primary {
+                    match tx_contracts(query, &txid) {
+                        Some(d) if d["inputs"][vin as usize]["instance"].as_str() == Some(key) => Some(d),
+                        _ => continue,
+                    }
+                } else {
+                    None
                 };
-                let input = &d["inputs"][vin as usize];
                 let tx = match query.lookup_txn(&txid) {
                     Some(t) => t,
                     None => continue,
                 };
-                let prev = &tx.input[vin as usize].previous_output;
-                let prev_spk = query
-                    .lookup_txn(&prev.txid)
-                    .and_then(|t| t.output.get(prev.vout as usize).map(|o| hex(o.script_pubkey.as_bytes())));
-                let mine = if id == *leaf_id {
-                    input["instance"].as_str() == Some(key)
-                } else {
-                    // A tapscript leaf of the instance: its coin must be one of
-                    // the instance's states.
-                    prev_spk.as_ref().map_or(false, |s| spks.contains(s))
+                let prev = match tx.input.get(vin as usize) {
+                    Some(i) => i.previous_output,
+                    None => continue,
                 };
-                if !mine {
-                    continue;
-                }
-                if id == *leaf_id && template.is_null() {
+                let prev_spk = spent_script(query, &prev);
+                let d = match d {
+                    Some(d) => d,
+                    None if prev_spk.as_ref().map_or(false, |s| spks.contains(s)) => match tx_contracts(query, &txid) {
+                        Some(d) => d,
+                        None => continue,
+                    },
+                    None => continue,
+                };
+                let input = &d["inputs"][vin as usize];
+                if primary && template.is_null() {
                     template = input["template"].clone();
                     terms = input["terms"].clone();
                     // The instance's tapscript leaves: their hashes from the
@@ -1737,8 +1830,8 @@ pub mod api {
                     spks.insert(s.clone());
                 }
                 for s in input["successors"].as_array().into_iter().flatten() {
-                    if let Some(v) = s["vout"].as_u64() {
-                        spks.insert(hex(tx.output[v as usize].script_pubkey.as_bytes()));
+                    if let Some(o) = s["vout"].as_u64().and_then(|v| tx.output.get(v as usize)) {
+                        spks.insert(hex(o.script_pubkey.as_bytes()));
                     }
                 }
                 let successors: Vec<Json> = input["successors"]
