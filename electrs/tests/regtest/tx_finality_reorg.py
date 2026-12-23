@@ -10,7 +10,9 @@ run-electrs-supervised.sh, as it does in production.
    in an issued asset, in a certified block anchored to parent block P: each
    status carries the anchor (P, depth 1) and the certification (3 signers,
    quorum 2); each fee names its asset. Two parent blocks and one Sequentia
-   block later the depth reads 3.
+   block later the depth reads 3. Each anchor carries the node's check of
+   the tip's anchor (ok). The genesis issuance, which spends an outpoint no
+   transaction made, is served with that input's previous output left out.
 2. A block certified by fewer than the quorum (an escaping-stall block): the
    status of the transaction in it reads certified false, 1 signer.
 3. The parent orphans P: the node disconnects every block anchored at or above
@@ -160,6 +162,10 @@ class TxFinalityReorg(BitcoinTestFramework):
     def wait_synced(self):
         tip = self.node.getbestblockhash()
         self.wait_for("electrs at the node's tip %s" % tip, lambda: self.api("/blocks/tip/hash", raw=True) == tip)
+        # The node's check of the tip's anchor is asked for once the blocks are
+        # indexed; wait for this tip's, so every status read from here carries it.
+        self.wait_for("electrs' check of the tip's anchor",
+                      lambda: "tip_anchor_status" in self.api("/block/%s/status" % tip).get("bitcoin_anchor", {}))
         # The mempool is read after the blocks; let it catch up too.
         mem = set(self.node.getrawmempool())
         self.wait_for("electrs' mempool", lambda: set(self.api("/mempool/txids")) == mem)
@@ -274,7 +280,7 @@ class TxFinalityReorg(BitcoinTestFramework):
         self.rec["1_status"] = st
         assert_equal(self.last_cache_control, "public, max-age=10")
         assert_equal((st["confirmed"], st["block_hash"]), (True, B))
-        assert_equal(st["bitcoin_anchor"], {"height": P_h, "hash": P, "depth": 1})
+        assert_equal(st["bitcoin_anchor"], {"height": P_h, "hash": P, "depth": 1, "tip_anchor_status": "ok"})
         assert_equal(st["certification"], {"certified": True, "signers": 3, "quorum": 2})
         for txid, asset in ((t_pol, pol), (t_x, X)):
             tx = self.api("/tx/%s" % txid)
@@ -293,6 +299,25 @@ class TxFinalityReorg(BitcoinTestFramework):
         assert_equal((bs["in_best_chain"], bs["bitcoin_anchor"], bs["certification"]),
                      (True, st["bitcoin_anchor"], st["certification"]))
         self.log.info("   %s: %s", t_pol, json.dumps(st))
+
+        # The genesis issuance of the policy asset spends an outpoint that no
+        # transaction made, so the index holds no output for it. Its block and
+        # the transaction are served all the same, that input without its
+        # previous output, by the same electrs process.
+        pid = self.electrs_pid()
+        genesis_txs = self.api("/block/%s/txs" % node.getblockhash(0))
+        phantom = [(t["txid"], v) for t in genesis_txs for v in t["vin"]
+                   if v["prevout"] is None and not v["is_coinbase"]]
+        assert phantom, "no genesis input spending an outpoint the index does not hold"
+        phantom_txid, phantom_vin = phantom[0]
+        assert node.gettxout(phantom_vin["txid"], phantom_vin["vout"]) is None
+        tx = self.api("/tx/%s" % phantom_txid)
+        self.rec["1_tx_spending_unindexed_output"] = {"txid": phantom_txid, "vin": tx["vin"], "status": tx["status"]}
+        assert phantom_vin in tx["vin"]
+        assert_equal(tx["status"]["confirmed"], True)
+        assert_equal(self.electrs_pid(), pid)
+        self.log.info("   %s spends %s:%d, which the index does not hold: served, prevout null",
+                      phantom_txid, phantom_vin["txid"], phantom_vin["vout"])
 
         self.advance_parent(2)
         self.produce()

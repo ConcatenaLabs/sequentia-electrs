@@ -12,6 +12,8 @@ use std::iter::FromIterator;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "liquid")]
+use crate::chain::BNetwork;
 use crate::chain::{deserialize, BlockHash, Network, OutPoint, Transaction, TxOut, Txid};
 use crate::config::Config;
 use crate::daemon::Daemon;
@@ -21,8 +23,12 @@ use crate::new_index::{
     compute_script_hash, schema::FullHash, ChainQuery, FundingInfo, GetAmountVal, ScriptStats,
     SpendingInfo, SpendingInput, TxHistoryInfo, Utxo,
 };
+#[cfg(feature = "liquid")]
+use crate::util::fees::fees_by_asset;
 use crate::util::fees::{make_fee_histogram, TxFeeInfo};
-use crate::util::{extract_tx_prevouts, full_hash, get_prev_outpoints, is_spendable, Bytes};
+use crate::util::{
+    extract_tx_prevouts, full_hash, get_prev_outpoints, has_prevout, is_spendable, Bytes,
+};
 
 #[cfg(feature = "liquid")]
 use crate::elements::asset;
@@ -30,9 +36,40 @@ use crate::elements::asset;
 const RECENT_TXS_SIZE: usize = 10;
 const BACKLOG_STATS_TTL: u64 = 10;
 
+/// Where the mempool reads confirmed outputs from: the chain index.
+trait ConfirmedTxos: Send + Sync {
+    /// The outputs among `outpoints` that are confirmed; the others are left out.
+    fn lookup_available_txos(&self, outpoints: BTreeSet<OutPoint>) -> HashMap<OutPoint, TxOut>;
+}
+
+impl ConfirmedTxos for ChainQuery {
+    fn lookup_available_txos(&self, outpoints: BTreeSet<OutPoint>) -> HashMap<OutPoint, TxOut> {
+        ChainQuery::lookup_available_txos(self, outpoints)
+    }
+}
+
+/// The part of the configuration the mempool reads.
+struct MempoolConfig {
+    network_type: Network,
+    index_unspendables: bool,
+    #[cfg(feature = "liquid")]
+    parent_network: BNetwork,
+}
+
+impl From<&Config> for MempoolConfig {
+    fn from(config: &Config) -> Self {
+        MempoolConfig {
+            network_type: config.network_type,
+            index_unspendables: config.index_unspendables,
+            #[cfg(feature = "liquid")]
+            parent_network: config.parent_network,
+        }
+    }
+}
+
 pub struct Mempool {
-    chain: Arc<ChainQuery>,
-    config: Arc<Config>,
+    chain: Arc<dyn ConfirmedTxos>,
+    config: MempoolConfig,
     txstore: HashMap<Txid, Transaction>,
     feeinfo: HashMap<Txid, TxFeeInfo>,
     // Map txid -> scripthashes touched, to prune efficiently on eviction.
@@ -41,6 +78,8 @@ pub struct Mempool {
     edges: HashMap<OutPoint, (Txid, u32)>,          // OutPoint -> (spending_txid, spending_vin)
     recent: ArrayDeque<TxOverview, RECENT_TXS_SIZE, Wrapping>, // The N most recent txs to enter the mempool
     backlog_stats: (BacklogStats, Instant),
+    backlog_stats_dirty: bool,
+    broadcast_epoch: u64,
 
     // monitoring
     latency: HistogramVec, // mempool requests latency
@@ -87,6 +126,14 @@ pub struct AssetValue {
 
 impl Mempool {
     pub fn new(chain: Arc<ChainQuery>, metrics: &Metrics, config: Arc<Config>) -> Self {
+        Self::with_chain(chain, metrics, MempoolConfig::from(&*config))
+    }
+
+    fn with_chain(
+        chain: Arc<dyn ConfirmedTxos>,
+        metrics: &Metrics,
+        config: MempoolConfig,
+    ) -> Self {
         Mempool {
             chain,
             config,
@@ -100,6 +147,8 @@ impl Mempool {
                 BacklogStats::default(),
                 Instant::now() - Duration::from_secs(BACKLOG_STATS_TTL),
             ),
+            backlog_stats_dirty: false,
+            broadcast_epoch: 0,
             latency: metrics.histogram_vec(
                 HistogramOpts::new("mempool_latency", "Mempool requests latency (in seconds)"),
                 &["part"],
@@ -297,6 +346,12 @@ impl Mempool {
         self.txstore.keys().collect()
     }
 
+    /// Every transaction in the mempool, borrowed: for a scan that looks at
+    /// each without keeping it.
+    pub fn txs(&self) -> impl Iterator<Item = (&Txid, &Transaction)> {
+        self.txstore.iter()
+    }
+
     #[trace]
     // Get an overview of the most recent transactions
     pub fn recent_txs_overview(&self) -> Vec<&TxOverview> {
@@ -324,29 +379,116 @@ impl Mempool {
             .start_timer();
         let feeinfo: Vec<&TxFeeInfo> = self.feeinfo.values().collect();
         self.backlog_stats = (BacklogStats::from_feeinfo_slice(&feeinfo), Instant::now());
+        self.backlog_stats_dirty = false;
     }
 
-    #[trace]
-    pub fn add_by_txid(&mut self, daemon: &Daemon, txid: Txid) -> Result<()> {
-        if self.txstore.get(&txid).is_none() {
-            if let Ok(tx) = daemon.getmempooltx(&txid) {
-                let mut txs_map = HashMap::new();
-                txs_map.insert(txid, tx);
-                self.add(txs_map)
-            } else {
-                bail!("add_by_txid cannot find {}", txid);
-            }
-        } else {
-            Ok(())
+    fn needs_backlog_stats_refresh(&self) -> bool {
+        self.backlog_stats_dirty
+            || self.backlog_stats.1.elapsed() > Duration::from_secs(BACKLOG_STATS_TTL)
+    }
+
+    fn maybe_refresh_backlog_stats(&mut self) {
+        if self.needs_backlog_stats_refresh() {
+            self.update_backlog_stats();
         }
     }
 
+    /// Index a transaction the daemon has just accepted, without waiting for
+    /// the next poll. The transaction is fetched before the write lock is
+    /// taken, so readers never wait on the daemon.
     #[trace]
-    fn add(&mut self, txs_map: HashMap<Txid, Transaction>) -> Result<()> {
+    pub fn add_by_txid(mempool: &RwLock<Mempool>, daemon: &Daemon, txid: Txid) -> Result<()> {
+        if mempool.read().unwrap().txstore.contains_key(&txid) {
+            return Ok(());
+        }
+        let tx = daemon
+            .getmempooltx(&txid)
+            .chain_err(|| format!("add_by_txid cannot find {}", txid))?;
+        let mut txs_map = HashMap::new();
+        txs_map.insert(txid, tx);
+        mempool.write().unwrap().add_from_broadcast(txs_map);
+        Ok(())
+    }
+
+    fn add_from_broadcast(&mut self, txs_map: HashMap<Txid, Transaction>) {
+        self.broadcast_epoch = self.broadcast_epoch.wrapping_add(1);
+        self.add(txs_map);
+        self.count
+            .with_label_values(&["txs"])
+            .set(self.txstore.len() as f64);
+        if self.backlog_stats_dirty {
+            self.update_backlog_stats();
+        }
+    }
+
+    /// Apply a poll batch fetched while `broadcast_epoch` was `start_epoch`.
+    /// If a broadcast raced with the poll, drop any fetched transaction (and
+    /// its descendants in the batch) that conflicts with an already-indexed
+    /// outpoint spend so the stale poll cannot evict the newer replacement.
+    fn add_from_poll(&mut self, mut fetched_txs: HashMap<Txid, Transaction>, start_epoch: u64) {
+        if self.broadcast_epoch != start_epoch {
+            let mut stale: HashSet<Txid> = fetched_txs
+                .iter()
+                .filter(|(txid, tx)| {
+                    tx.input.iter().any(|txin| {
+                        matches!(
+                            self.edges.get(&txin.previous_output),
+                            Some((spender, _)) if spender != *txid
+                        )
+                    })
+                })
+                .map(|(txid, _)| *txid)
+                .collect();
+            if !stale.is_empty() {
+                loop {
+                    let before = stale.len();
+                    for (txid, tx) in &fetched_txs {
+                        if stale.contains(txid) {
+                            continue;
+                        }
+                        if tx
+                            .input
+                            .iter()
+                            .any(|txin| stale.contains(&txin.previous_output.txid))
+                        {
+                            stale.insert(*txid);
+                        }
+                    }
+                    if stale.len() == before {
+                        break;
+                    }
+                }
+                debug!(
+                    "skipping {} stale poll mempool transactions conflicting with a concurrent broadcast",
+                    stale.len()
+                );
+                fetched_txs.retain(|txid, _| !stale.contains(txid));
+            }
+        }
+        if !fetched_txs.is_empty() {
+            self.add(fetched_txs);
+        }
+    }
+
+    /// Index transactions the daemon holds in its mempool. One that spends an
+    /// output that is nowhere to be found is left out, with those of the batch
+    /// that spend from it; the rest are indexed.
+    #[trace]
+    fn add(&mut self, mut txs_map: HashMap<Txid, Transaction>) {
         self.delta
             .with_label_values(&["add"])
             .observe(txs_map.len() as f64);
         let _timer = self.latency.with_label_values(&["add"]).start_timer();
+
+        // A transaction indexed since the batch was put together (by a
+        // broadcast, while a poll was fetching) stays as it is: indexing it
+        // again would repeat its history entries.
+        txs_map.retain(|txid, _| !self.txstore.contains_key(txid));
+
+        // Replace-By-Fee: whatever these transactions conflict with has left
+        // the daemon's mempool, and goes before they are indexed, so that an
+        // outpoint never has two spenders here.
+        self.evict_conflicts(&txs_map);
 
         let spent_prevouts = get_prev_outpoints(txs_map.values());
 
@@ -367,15 +509,32 @@ impl Mempool {
             .collect();
 
         // Lookup remaining spent prevouts in mempool & on-chain
-        // Fails if any are missing.
-        txos.extend(self.lookup_txos(remain_prevouts)?);
+        txos.extend(self.lookup_available_txos(remain_prevouts));
+
+        // A transaction whose previous output is in neither is not indexed:
+        // its parent left the mempool view since the batch was fetched (it
+        // was replaced), or it spends an outpoint no transaction made. If the
+        // daemon still holds it, the next poll fetches it again. Failing the
+        // whole batch for it would stop the mempool from being followed.
+        let unresolved = unresolved_txids(&txs_map, &txos);
+        if !unresolved.is_empty() {
+            warn!(
+                "not indexing {} mempool transactions with unknown previous outputs: {:?}",
+                unresolved.len(),
+                unresolved.iter().take(10).collect::<Vec<_>>()
+            );
+            txs_map.retain(|txid, _| !unresolved.contains(txid));
+        }
 
         // Add to txstore and indexes
+        if !txs_map.is_empty() {
+            self.backlog_stats_dirty = true;
+        }
         for (txid, tx) in txs_map {
             self.txstore.insert(txid, tx);
             let tx = self.txstore.get(&txid).expect("was just added");
 
-            let prevouts = extract_tx_prevouts(&tx, &txos, false);
+            let prevouts = extract_tx_prevouts(&tx, &txos, true);
             let txid_bytes = full_hash(&txid[..]);
             let mut tx_scripthashes = Vec::with_capacity(tx.input.len() + tx.output.len()); // best-effort capacity hint
 
@@ -385,26 +544,19 @@ impl Mempool {
             // SEQUENTIA: summarize the tx for the recent-tx list. On the any-asset
             // chain each output is either explicit or blinded, and the fee may be
             // paid in any asset, so walk the outputs once to collect the per-asset
-            // explicit output totals, the blinded flag, and the real fee asset/amount.
+            // explicit output totals and the blinded flag; the fee is the first
+            // fee asset's (the node relays only transactions paying in one).
             #[cfg(feature = "liquid")]
             let (out_values, confidential, fee_asset, fee_amount) = {
                 let mut totals: HashMap<AssetId, u64> = HashMap::new();
                 let mut confidential = false;
-                let mut fee_asset: Option<AssetId> = None;
-                let mut fee_amount: u64 = 0;
-                for txout in &tx.output {
-                    if txout.is_fee() {
-                        // Fee outputs are always explicit in Elements.
-                        if let (Some(a), Some(v)) =
-                            (txout.asset.explicit(), txout.value.explicit())
-                        {
-                            fee_asset.get_or_insert(a);
-                            fee_amount += v;
-                        }
-                        continue;
-                    }
+                // Fee outputs are always explicit in Elements.
+                for txout in tx.output.iter().filter(|txout| !txout.is_fee()) {
                     match (txout.asset.explicit(), txout.value.explicit()) {
-                        (Some(a), Some(v)) => *totals.entry(a).or_insert(0) += v,
+                        (Some(a), Some(v)) => {
+                            let total = totals.entry(a).or_insert(0);
+                            *total = total.saturating_add(v);
+                        }
                         _ => confidential = true,
                     }
                 }
@@ -415,6 +567,10 @@ impl Mempool {
                 // Largest raw value first as a stable "primary" (cross-asset value
                 // isn't truly comparable without prices, but this is deterministic).
                 out_values.sort_unstable_by(|a, b| b.value.cmp(&a.value));
+                let (fee_asset, fee_amount) = match fees_by_asset(tx).first() {
+                    Some((asset, amount)) => (Some(*asset), *amount),
+                    None => (None, 0),
+                };
                 (out_values, confidential, fee_asset, fee_amount)
             };
 
@@ -502,8 +658,60 @@ impl Mempool {
                 &mut self.asset_issuance,
             );
         }
+    }
 
-        Ok(())
+    /// Evict the indexed transactions that `txs` replace: every one spending an
+    /// outpoint that one of `txs` spends, with all its descendants.
+    ///
+    /// Two transactions of `txs` that conflict with each other are both
+    /// indexed (a consistent snapshot of the daemon's mempool holds no such
+    /// pair); the edge of the outpoint they share then names one of them, and
+    /// `remove` leaves it alone when the other goes.
+    ///
+    /// Stale poll batches that raced with a concurrent broadcast are filtered
+    /// in `add_from_poll` before reaching `add`, so a poll does not evict a
+    /// newer broadcast replacement.
+    fn evict_conflicts(&mut self, txs: &HashMap<Txid, Transaction>) {
+        let mut conflicts = HashSet::new();
+        for (txid, tx) in txs {
+            for txin in &tx.input {
+                match self.edges.get(&txin.previous_output) {
+                    Some((spender, _)) if spender != txid => {
+                        conflicts.insert(*spender);
+                    }
+                    _ => (),
+                }
+            }
+        }
+        if conflicts.is_empty() {
+            return;
+        }
+        let evicted = self.with_descendants(conflicts);
+        debug!(
+            "evicting {} replaced mempool transactions: {:?}",
+            evicted.len(),
+            evicted.iter().take(10).collect::<Vec<_>>()
+        );
+        self.remove(evicted.iter().collect());
+    }
+
+    /// `txids` and every indexed transaction that spends, directly or through
+    /// others, an output of one of them.
+    fn with_descendants(&self, txids: HashSet<Txid>) -> HashSet<Txid> {
+        let mut found = HashSet::new();
+        let mut pending: Vec<Txid> = txids.into_iter().collect();
+        while let Some(txid) = pending.pop() {
+            if !found.insert(txid) {
+                continue;
+            }
+            let outputs = self.txstore.get(&txid).map_or(0, |tx| tx.output.len());
+            for vout in 0..outputs {
+                if let Some((child, _)) = self.edges.get(&OutPoint::new(txid, vout as u32)) {
+                    pending.push(*child);
+                }
+            }
+        }
+        found
     }
 
     fn lookup_txo(&self, outpoint: &OutPoint) -> Option<TxOut> {
@@ -512,8 +720,23 @@ impl Mempool {
             .and_then(|tx| tx.output.get(outpoint.vout as usize).cloned())
     }
 
+    /// The outputs `outpoints` name, from the mempool or the chain. Fails if
+    /// any is missing.
     #[trace]
     pub fn lookup_txos(&self, outpoints: BTreeSet<OutPoint>) -> Result<HashMap<OutPoint, TxOut>> {
+        let txos = self.lookup_available_txos(outpoints.clone());
+        match outpoints.iter().find(|outpoint| !txos.contains_key(outpoint)) {
+            Some(missing) => bail!("missing txo {}", missing),
+            None => Ok(txos),
+        }
+    }
+
+    /// The outputs among `outpoints` that the mempool or the chain holds. One
+    /// that neither holds is left out: a transaction may spend an outpoint no
+    /// transaction made (a consensus-special spend), and a request that names
+    /// such a transaction is still answered.
+    #[trace]
+    pub fn lookup_available_txos(&self, outpoints: BTreeSet<OutPoint>) -> HashMap<OutPoint, TxOut> {
         let _timer = self
             .latency
             .with_label_values(&["lookup_txos"])
@@ -528,10 +751,10 @@ impl Mempool {
                     None => Either::Right(outpoint),
                 });
 
-        // Get the remaining txos from the chain (fails if any are missing)
-        txos.extend(self.chain.lookup_txos(remain_outpoints)?);
+        // Get the remaining txos from the chain
+        txos.extend(self.chain.lookup_available_txos(remain_outpoints));
 
-        Ok(txos)
+        txos
     }
 
     #[trace]
@@ -541,31 +764,49 @@ impl Mempool {
             .observe(to_remove.len() as f64);
         let _timer = self.latency.with_label_values(&["remove"]).start_timer();
 
+        let mut removed_any = false;
         for txid in &to_remove {
-            let tx = self
-                .txstore
-                .remove(*txid)
-                .unwrap_or_else(|| panic!("missing mempool tx {}", txid));
+            // Already gone: a replacement that came in through a broadcast
+            // evicts what it conflicts with, ahead of the poll that would.
+            let tx = match self.txstore.remove(*txid) {
+                Some(tx) => tx,
+                None => {
+                    debug!("mempool tx {} was already removed", txid);
+                    continue;
+                }
+            };
+            removed_any = true;
 
-            self.feeinfo.remove(*txid).unwrap_or_else(|| {
-                panic!("missing mempool tx feeinfo {}", txid);
-            });
+            self.feeinfo.remove(*txid);
 
-            let scripthashes = self
-                .tx_scripthashes
-                .remove(*txid)
-                .unwrap_or_else(|| panic!("missing tx_scripthashes for {}", txid));
-            prune_history_entries(&mut self.history, &scripthashes, txid);
-
-            for txin in tx.input {
-                assert!(
-                    self.edges.remove(&txin.previous_output).is_some(),
-                    "missing mempool edge for outpoint {}:{} (tx {})",
-                    txin.previous_output.txid,
-                    txin.previous_output.vout,
-                    txid
-                );
+            match self.tx_scripthashes.remove(*txid) {
+                Some(scripthashes) => prune_history_entries(&mut self.history, &scripthashes, txid),
+                None => warn!("missing tx_scripthashes for mempool tx {}", txid),
             }
+
+            // Only the edges that name this transaction are its own. An edge
+            // naming another spender belongs to a transaction still indexed,
+            // and removing it would leave that one's spend unrecorded.
+            for txin in tx.input {
+                let outpoint = txin.previous_output;
+                match self.edges.get(&outpoint).map(|(spender, _)| *spender) {
+                    Some(spender) if spender == **txid => {
+                        self.edges.remove(&outpoint);
+                    }
+                    Some(spender) => warn!(
+                        "mempool edge for outpoint {}:{} names {}, not the removed tx {}",
+                        outpoint.txid, outpoint.vout, spender, txid
+                    ),
+                    None => warn!(
+                        "missing mempool edge for outpoint {}:{} (tx {})",
+                        outpoint.txid, outpoint.vout, txid
+                    ),
+                }
+            }
+        }
+
+        if removed_any {
+            self.backlog_stats_dirty = true;
         }
 
         #[cfg(feature = "liquid")]
@@ -596,10 +837,15 @@ impl Mempool {
         daemon: &Daemon,
         tip: &BlockHash,
     ) -> Result<bool> {
-        let (_timer, count) = {
+        let (_timer, count, start_epoch, indexed_before) = {
             let mempool = mempool.read().unwrap();
             let timer = mempool.latency.with_label_values(&["update"]).start_timer();
-            (timer, mempool.count.clone())
+            (
+                timer,
+                mempool.count.clone(),
+                mempool.broadcast_epoch,
+                mempool.txids_set(),
+            )
         };
 
         // Get bitcoind's current list of mempool txids
@@ -607,16 +853,23 @@ impl Mempool {
             .getmempooltxids()
             .chain_err(|| "failed to update mempool from daemon")?;
 
-        // Get the list of mempool txids in the local mempool view
-        let indexed_txids = mempool.read().unwrap().txids_set();
-
-        // Remove evicted mempool transactions from the local mempool view
-        let evicted_txids = indexed_txids
+        // Remove evicted mempool transactions from the local mempool view.
+        // Diff against the pre-RPC snapshot so a transaction added concurrently
+        // via `add_by_txid` during `getmempooltxids()` is never evicted by a
+        // stale daemon snapshot.
+        let evicted_txids = indexed_before
             .difference(&bitcoind_txids)
             .collect::<HashSet<_>>();
         if !evicted_txids.is_empty() {
-            mempool.write().unwrap().remove(evicted_txids);
+            let mut mp = mempool.write().unwrap();
+            mp.remove(evicted_txids);
+            count
+                .with_label_values(&["txs"])
+                .set(mp.txstore.len() as f64);
         } // avoids acquiring a lock when there are no evictions
+
+        // Get the current list of mempool txids in the local mempool view
+        let indexed_txids = mempool.read().unwrap().txids_set();
 
         // Find transactions available in bitcoind's mempool but not indexed locally
         let new_txids = bitcoind_txids
@@ -640,6 +893,13 @@ impl Mempool {
             .set(new_txids.len() as f64);
 
         if new_txids.is_empty() {
+            if mempool.read().unwrap().needs_backlog_stats_refresh() {
+                let mut mp = mempool.write().unwrap();
+                count
+                    .with_label_values(&["txs"])
+                    .set(mp.txstore.len() as f64);
+                mp.maybe_refresh_backlog_stats();
+            }
             return Ok(true);
         }
 
@@ -699,21 +959,54 @@ impl Mempool {
         if !fetched_txs.is_empty() {
             let mut mempool = mempool.write().unwrap();
 
-            mempool.add(fetched_txs)?;
+            mempool.add_from_poll(fetched_txs, start_epoch);
 
             count
                 .with_label_values(&["txs"])
                 .set(mempool.txstore.len() as f64);
 
-            // Update cached backlog stats (if expired)
-            if mempool.backlog_stats.1.elapsed() > Duration::from_secs(BACKLOG_STATS_TTL) {
-                mempool.update_backlog_stats();
-            }
+            // Update cached backlog stats (if dirty or expired)
+            mempool.maybe_refresh_backlog_stats();
+        } else if mempool.read().unwrap().needs_backlog_stats_refresh() {
+            let mut mempool = mempool.write().unwrap();
+            count
+                .with_label_values(&["txs"])
+                .set(mempool.txstore.len() as f64);
+            mempool.maybe_refresh_backlog_stats();
         }
 
         trace!("mempool is synced");
 
         Ok(true)
+    }
+}
+
+/// The transactions of `txs` with a previous output that `txos` does not hold,
+/// and those of `txs` that spend from one of them, directly or through others.
+fn unresolved_txids(
+    txs: &HashMap<Txid, Transaction>,
+    txos: &HashMap<OutPoint, TxOut>,
+) -> HashSet<Txid> {
+    let mut unresolved = HashSet::new();
+    loop {
+        let found = unresolved.len();
+        for (txid, tx) in txs {
+            if unresolved.contains(txid) {
+                continue;
+            }
+            let unknown_prevout = tx.input.iter().filter(|txin| has_prevout(txin)).any(|txin| {
+                let prevout = &txin.previous_output;
+                unresolved.contains(&prevout.txid) || !txos.contains_key(prevout)
+            });
+            if unknown_prevout {
+                unresolved.insert(*txid);
+            }
+        }
+        // Each pass finds the next generation of descendants; in a batch
+        // where every previous output is known, the first is the only one.
+        if unresolved.len() == found {
+            return unresolved;
+        }
     }
 }
 
@@ -723,19 +1016,19 @@ fn prune_history_entries(
     txid: &Txid,
 ) {
     for scripthash in scripthashes {
-        let entries = history
-            .get_mut(scripthash)
-            .unwrap_or_else(|| panic!("missing history bucket for {:?}", scripthash));
+        let entries = match history.get_mut(scripthash) {
+            Some(entries) => entries,
+            None => {
+                warn!("missing mempool history bucket for tx {}", txid);
+                continue;
+            }
+        };
 
         let before = entries.len();
         entries.retain(|entry| entry.get_txid() != *txid);
-        let removed = before - entries.len();
-        assert!(
-            removed > 0,
-            "tx {} not found in history bucket {:?}",
-            txid,
-            scripthash
-        );
+        if entries.len() == before {
+            warn!("mempool tx {} not found in its history bucket", txid);
+        }
 
         if entries.is_empty() {
             history.remove(scripthash);
@@ -774,5 +1067,439 @@ impl BacklogStats {
             total_fee,
             fee_histogram: make_fee_histogram(fees.iter().copied().collect()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chain::Script;
+
+    /// Confirmed outputs, as the chain index would answer for them.
+    struct Confirmed(HashMap<OutPoint, TxOut>);
+
+    impl ConfirmedTxos for Confirmed {
+        fn lookup_available_txos(&self, outpoints: BTreeSet<OutPoint>) -> HashMap<OutPoint, TxOut> {
+            outpoints
+                .into_iter()
+                .filter_map(|outpoint| Some((outpoint, self.0.get(&outpoint)?.clone())))
+                .collect()
+        }
+    }
+
+    fn script() -> Script {
+        vec![0x51].into()
+    }
+
+    #[cfg(not(feature = "liquid"))]
+    fn txout(value: u64) -> TxOut {
+        TxOut {
+            value: bitcoin::Amount::from_sat(value),
+            script_pubkey: script(),
+        }
+    }
+
+    #[cfg(feature = "liquid")]
+    fn txout(value: u64) -> TxOut {
+        use elements::confidential::{Asset, Value};
+        TxOut {
+            asset: Asset::Explicit(*Network::LiquidRegtest.native_asset()),
+            value: Value::Explicit(value),
+            script_pubkey: script(),
+            ..Default::default()
+        }
+    }
+
+    /// A transaction spending `inputs` into outputs of `values`; `tag` tells
+    /// apart transactions that are otherwise the same.
+    #[cfg(not(feature = "liquid"))]
+    fn tx(inputs: &[OutPoint], values: &[u64], tag: u32) -> (Txid, Transaction) {
+        use bitcoin::{absolute::LockTime, transaction::Version, TxIn};
+        let tx = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::from_consensus(tag),
+            input: inputs
+                .iter()
+                .map(|outpoint| TxIn {
+                    previous_output: *outpoint,
+                    ..Default::default()
+                })
+                .collect(),
+            output: values.iter().map(|value| txout(*value)).collect(),
+        };
+        (tx.compute_txid(), tx)
+    }
+
+    #[cfg(feature = "liquid")]
+    fn tx(inputs: &[OutPoint], values: &[u64], tag: u32) -> (Txid, Transaction) {
+        use elements::{LockTime, TxIn};
+        let tx = Transaction {
+            version: 2,
+            lock_time: LockTime::from_consensus(tag),
+            input: inputs
+                .iter()
+                .map(|outpoint| TxIn {
+                    previous_output: *outpoint,
+                    ..Default::default()
+                })
+                .collect(),
+            output: values.iter().map(|value| txout(*value)).collect(),
+        };
+        (tx.txid(), tx)
+    }
+
+    /// The `n`th confirmed output, worth 100 000.
+    fn confirmed(n: u8) -> OutPoint {
+        OutPoint::new(deserialize(&[n; 32]).unwrap(), 0)
+    }
+
+    fn mempool() -> Mempool {
+        let chain = Confirmed((1..=9).map(|n| (confirmed(n), txout(100_000))).collect());
+        let config = MempoolConfig {
+            #[cfg(not(feature = "liquid"))]
+            network_type: Network::Regtest,
+            #[cfg(feature = "liquid")]
+            network_type: Network::LiquidRegtest,
+            index_unspendables: false,
+            #[cfg(feature = "liquid")]
+            parent_network: BNetwork::Regtest,
+        };
+        let metrics = Metrics::new("127.0.0.1:0".parse().unwrap());
+        Mempool::with_chain(Arc::new(chain), &metrics, config)
+    }
+
+    fn add(mempool: &mut Mempool, txs: &[&(Txid, Transaction)]) {
+        let batch = txs.iter().map(|(txid, tx)| (*txid, tx.clone())).collect();
+        mempool.add(batch);
+    }
+
+    fn remove(mempool: &mut Mempool, txids: &[Txid]) {
+        mempool.remove(txids.iter().collect());
+    }
+
+    fn txids(txids: &[Txid]) -> HashSet<Txid> {
+        txids.iter().copied().collect()
+    }
+
+    fn spender(mempool: &Mempool, outpoint: &OutPoint) -> Option<Txid> {
+        mempool.lookup_spend(outpoint).map(|spend| spend.txid)
+    }
+
+    /// Every index agrees with the transactions held: one edge per input, to
+    /// its transaction, and history, fees and scripts for those alone.
+    fn assert_consistent(mempool: &Mempool) {
+        let held = mempool.txids_set();
+        let inputs: usize = mempool.txstore.values().map(|tx| tx.input.len()).sum();
+        assert_eq!(mempool.edges.len(), inputs);
+        for (txid, tx) in &mempool.txstore {
+            for (vin, txin) in tx.input.iter().enumerate() {
+                assert_eq!(
+                    mempool.edges.get(&txin.previous_output),
+                    Some(&(*txid, vin as u32))
+                );
+            }
+        }
+        assert_eq!(mempool.feeinfo.keys().copied().collect::<HashSet<_>>(), held);
+        assert_eq!(
+            mempool.tx_scripthashes.keys().copied().collect::<HashSet<_>>(),
+            held
+        );
+        let in_history: HashSet<Txid> = mempool
+            .history
+            .values()
+            .flatten()
+            .map(|entry| entry.get_txid())
+            .collect();
+        assert_eq!(in_history, held);
+    }
+
+    #[test]
+    fn replacement_evicts_the_transaction_it_replaces() {
+        let mut mempool = mempool();
+        let coin = confirmed(1);
+        let original = tx(&[coin], &[90_000], 0);
+        let replacement = tx(&[coin], &[80_000], 1);
+
+        add(&mut mempool, &[&original]);
+        assert_eq!(spender(&mempool, &coin), Some(original.0));
+
+        // The replacement is broadcast: it is indexed before the next poll.
+        add(&mut mempool, &[&replacement]);
+        assert_eq!(mempool.txids_set(), txids(&[replacement.0]));
+        assert_eq!(spender(&mempool, &coin), Some(replacement.0));
+        assert!(mempool.lookup_txn(&original.0).is_none());
+        assert_eq!(
+            mempool.history_txids(&compute_script_hash(&script()), 10),
+            vec![replacement.0]
+        );
+        assert_consistent(&mempool);
+
+        // The poll then finds the original gone from the daemon's mempool:
+        // there is nothing left to remove, and the replacement keeps its spend.
+        remove(&mut mempool, &[original.0]);
+        assert_eq!(spender(&mempool, &coin), Some(replacement.0));
+        assert_consistent(&mempool);
+
+        // The replacement confirms.
+        remove(&mut mempool, &[replacement.0]);
+        assert!(mempool.txstore.is_empty() && mempool.edges.is_empty());
+        assert!(mempool.history.is_empty());
+        assert_consistent(&mempool);
+    }
+
+    #[test]
+    fn two_replacements_between_polls() {
+        let mut mempool = mempool();
+        let (coin, other) = (confirmed(1), confirmed(2));
+        let first = tx(&[coin], &[90_000], 0);
+        let second = tx(&[coin, other], &[180_000], 1);
+        let third = tx(&[coin], &[70_000], 2);
+
+        add(&mut mempool, &[&first]);
+        add(&mut mempool, &[&second]);
+        assert_eq!(spender(&mempool, &other), Some(second.0));
+        add(&mut mempool, &[&third]);
+        assert_eq!(mempool.txids_set(), txids(&[third.0]));
+        assert_eq!(spender(&mempool, &coin), Some(third.0));
+        // The second replacement's other input is free again.
+        assert_eq!(spender(&mempool, &other), None);
+        assert_consistent(&mempool);
+
+        // One poll finds both earlier ones gone.
+        remove(&mut mempool, &[first.0, second.0]);
+        assert_eq!(spender(&mempool, &coin), Some(third.0));
+        assert_consistent(&mempool);
+
+        remove(&mut mempool, &[third.0]);
+        assert!(mempool.txstore.is_empty() && mempool.edges.is_empty());
+        assert_consistent(&mempool);
+    }
+
+    #[test]
+    fn replacement_evicts_descendants() {
+        let mut mempool = mempool();
+        let (coin, second_coin, unrelated_coin) = (confirmed(1), confirmed(2), confirmed(3));
+        let parent = tx(&[coin], &[40_000, 40_000], 0);
+        let child = tx(&[OutPoint::new(parent.0, 0)], &[30_000], 0);
+        let grandchild = tx(&[OutPoint::new(child.0, 0)], &[20_000], 0);
+        // Spends the parent's other output together with a confirmed one.
+        let sibling = tx(&[OutPoint::new(parent.0, 1), second_coin], &[130_000], 0);
+        let unrelated = tx(&[unrelated_coin], &[90_000], 0);
+        let replacement = tx(&[coin], &[70_000], 1);
+
+        // One poll indexes a parent with those that spend from it.
+        add(
+            &mut mempool,
+            &[&parent, &child, &grandchild, &sibling, &unrelated],
+        );
+        assert_eq!(mempool.txstore.len(), 5);
+        assert!(mempool.has_unconfirmed_parents(&grandchild.0));
+        assert_consistent(&mempool);
+
+        add(&mut mempool, &[&replacement]);
+        assert_eq!(
+            mempool.txids_set(),
+            txids(&[replacement.0, unrelated.0])
+        );
+        assert_eq!(spender(&mempool, &coin), Some(replacement.0));
+        assert_eq!(spender(&mempool, &second_coin), None);
+        assert_eq!(spender(&mempool, &unrelated_coin), Some(unrelated.0));
+        assert_eq!(spender(&mempool, &OutPoint::new(parent.0, 0)), None);
+        assert_consistent(&mempool);
+
+        // The poll's own eviction of them all changes nothing.
+        remove(
+            &mut mempool,
+            &[parent.0, child.0, grandchild.0, sibling.0],
+        );
+        assert_eq!(mempool.txstore.len(), 2);
+        assert_consistent(&mempool);
+    }
+
+    #[test]
+    fn a_replacement_in_a_poll_batch_evicts_too() {
+        let mut mempool = mempool();
+        let coin = confirmed(1);
+        let original = tx(&[coin], &[90_000], 0);
+        let child = tx(&[OutPoint::new(original.0, 0)], &[80_000], 0);
+        let replacement = tx(&[coin], &[70_000], 1);
+        let follow_up = tx(&[OutPoint::new(replacement.0, 0)], &[60_000], 0);
+
+        add(&mut mempool, &[&original, &child]);
+        // The poll that missed the replacement's arrival fetches it with what
+        // spends from it.
+        add(&mut mempool, &[&replacement, &follow_up]);
+        assert_eq!(
+            mempool.txids_set(),
+            txids(&[replacement.0, follow_up.0])
+        );
+        assert_consistent(&mempool);
+    }
+
+    #[test]
+    fn indexing_a_transaction_again_changes_nothing() {
+        let mut mempool = mempool();
+        let original = tx(&[confirmed(1)], &[90_000], 0);
+        add(&mut mempool, &[&original]);
+        add(&mut mempool, &[&original]);
+        let scripthash = compute_script_hash(&script());
+        assert_eq!(mempool.history.get(&scripthash).map(Vec::len), Some(2));
+        assert_eq!(mempool.stats(&scripthash).funded_txo_count, 1);
+        assert_consistent(&mempool);
+    }
+
+    #[test]
+    fn remove_leaves_an_edge_it_does_not_own() {
+        let mut mempool = mempool();
+        let (coin, other_coin) = (confirmed(1), confirmed(2));
+        let original = tx(&[coin, other_coin], &[190_000], 0);
+        let conflicting = tx(&[coin], &[80_000], 1);
+        add(&mut mempool, &[&original]);
+
+        // An edge that names another spender, and one that is missing: states
+        // only an inconsistency could leave. Removing the transaction neither
+        // aborts nor takes the other spender's edge.
+        mempool.edges.insert(coin, (conflicting.0, 0));
+        mempool.edges.remove(&other_coin);
+        remove(&mut mempool, &[original.0]);
+        assert!(mempool.txstore.is_empty());
+        assert_eq!(spender(&mempool, &coin), Some(conflicting.0));
+        assert_eq!(spender(&mempool, &other_coin), None);
+
+        // A transaction that is not held is not an error either.
+        remove(&mut mempool, &[original.0, conflicting.0]);
+    }
+
+    #[test]
+    fn lookup_skips_the_outpoints_nothing_holds() {
+        let mut mempool = mempool();
+        let coin = confirmed(1);
+        let parent = tx(&[coin], &[90_000], 0);
+        add(&mut mempool, &[&parent]);
+        let unconfirmed = OutPoint::new(parent.0, 0);
+        // An outpoint no transaction made, as a consensus-special spend names.
+        let phantom = OutPoint::new(deserialize(&[0xee; 32]).unwrap(), 7);
+        let outpoints: BTreeSet<OutPoint> = vec![coin, unconfirmed, phantom].into_iter().collect();
+
+        let txos = mempool.lookup_available_txos(outpoints.clone());
+        assert_eq!(txos.len(), 2);
+        assert_eq!(txos.get(&coin), Some(&txout(100_000)));
+        assert_eq!(txos.get(&unconfirmed), Some(&txout(90_000)));
+
+        // The strict lookup names it.
+        let err = mempool.lookup_txos(outpoints).unwrap_err();
+        assert!(err.to_string().contains("missing txo"), "{}", err);
+        assert!(mempool
+            .lookup_txos(vec![coin, unconfirmed].into_iter().collect())
+            .is_ok());
+    }
+
+    #[test]
+    fn a_transaction_with_an_unknown_prevout_is_left_out() {
+        let mut mempool = mempool();
+        let phantom = OutPoint::new(deserialize(&[0xee; 32]).unwrap(), 7);
+        // Spends an outpoint nothing holds, and three that spend from it, in
+        // one batch with two that have nothing to do with it.
+        let orphan = tx(&[phantom, confirmed(1)], &[1_000, 1_000], 0);
+        let child = tx(&[OutPoint::new(orphan.0, 0)], &[900], 0);
+        let grandchild = tx(&[OutPoint::new(child.0, 0), confirmed(2)], &[800], 0);
+        let other_child = tx(&[OutPoint::new(orphan.0, 1)], &[700], 0);
+        let sound = tx(&[confirmed(3)], &[90_000], 0);
+        let sound_child = tx(&[OutPoint::new(sound.0, 0)], &[80_000], 0);
+
+        add(
+            &mut mempool,
+            &[&grandchild, &orphan, &sound_child, &child, &other_child, &sound],
+        );
+        assert_eq!(mempool.txids_set(), txids(&[sound.0, sound_child.0]));
+        // Nothing of those left out stays behind: their inputs read unspent.
+        assert_eq!(spender(&mempool, &confirmed(1)), None);
+        assert_eq!(spender(&mempool, &confirmed(2)), None);
+        assert_eq!(spender(&mempool, &confirmed(3)), Some(sound.0));
+        assert_consistent(&mempool);
+
+        // A poll's batch whose parent a broadcast has replaced meanwhile:
+        // the child goes unindexed, and the replacement stays.
+        let replaced = tx(&[confirmed(4)], &[90_000], 0);
+        let replacement = tx(&[confirmed(4)], &[80_000], 1);
+        let late_child = tx(&[OutPoint::new(replaced.0, 0)], &[70_000], 0);
+        add(&mut mempool, &[&replaced]);
+        add(&mut mempool, &[&replacement]);
+        add(&mut mempool, &[&late_child]);
+        assert_eq!(
+            mempool.txids_set(),
+            txids(&[sound.0, sound_child.0, replacement.0])
+        );
+        assert_consistent(&mempool);
+    }
+
+    #[test]
+    fn stale_poll_does_not_evict_concurrent_broadcast_replacement() {
+        let mut mempool = mempool();
+        let (coin, unrelated_coin) = (confirmed(1), confirmed(2));
+        let original = tx(&[coin], &[90_000], 0);
+        let original_child = tx(&[OutPoint::new(original.0, 0)], &[80_000], 0);
+        let replacement = tx(&[coin], &[70_000], 1);
+        let unrelated = tx(&[unrelated_coin], &[90_000], 0);
+
+        // Poll begins before the broadcast replacement arrives.
+        let start_epoch = mempool.broadcast_epoch;
+
+        // Meanwhile, the replacement is broadcast and indexed immediately.
+        let mut broadcast_batch = HashMap::new();
+        broadcast_batch.insert(replacement.0, replacement.1.clone());
+        mempool.add_from_broadcast(broadcast_batch);
+        assert_eq!(mempool.txids_set(), txids(&[replacement.0]));
+        assert_eq!(spender(&mempool, &coin), Some(replacement.0));
+
+        // The stale poll finishes with the replaced original, its child, and an
+        // unrelated tx. The original and its child must be dropped while the
+        // replacement remains intact and the unrelated tx is indexed.
+        let mut stale_poll_batch = HashMap::new();
+        stale_poll_batch.insert(original.0, original.1.clone());
+        stale_poll_batch.insert(original_child.0, original_child.1.clone());
+        stale_poll_batch.insert(unrelated.0, unrelated.1.clone());
+        mempool.add_from_poll(stale_poll_batch, start_epoch);
+
+        assert_eq!(
+            mempool.txids_set(),
+            txids(&[replacement.0, unrelated.0])
+        );
+        assert_eq!(spender(&mempool, &coin), Some(replacement.0));
+        assert_eq!(spender(&mempool, &unrelated_coin), Some(unrelated.0));
+        assert_consistent(&mempool);
+    }
+
+    #[test]
+    fn backlog_stats_refresh_on_broadcast_rbf_and_removal_only_poll() {
+        let mut mempool = mempool();
+        let (coin1, coin2) = (confirmed(1), confirmed(2));
+        let first = tx(&[coin1], &[90_000], 0);
+        let replacement = tx(&[coin1], &[70_000], 1);
+        let second = tx(&[coin2], &[85_000], 0);
+
+        add(&mut mempool, &[&first, &second]);
+        mempool.update_backlog_stats();
+        assert_eq!(mempool.backlog_stats().count, 2);
+        assert!(!mempool.backlog_stats_dirty);
+
+        // Broadcast RBF updates backlog stats immediately even within TTL.
+        let mut broadcast_batch = HashMap::new();
+        broadcast_batch.insert(replacement.0, replacement.1.clone());
+        mempool.add_from_broadcast(broadcast_batch);
+        assert!(!mempool.backlog_stats_dirty);
+        assert_eq!(mempool.backlog_stats().count, 2);
+        #[cfg(not(feature = "liquid"))]
+        assert_eq!(mempool.backlog_stats().total_fee, 30_000 + 15_000);
+
+        // Removal-only eviction marks backlog stats dirty so the poll refreshes
+        // them even when `new_txids` is empty and TTL has not expired.
+        remove(&mut mempool, &[replacement.0, second.0]);
+        assert!(mempool.backlog_stats_dirty);
+        assert!(mempool.needs_backlog_stats_refresh());
+        mempool.maybe_refresh_backlog_stats();
+        assert!(!mempool.backlog_stats_dirty);
+        assert_eq!(mempool.backlog_stats().count, 0);
+        assert_eq!(mempool.backlog_stats().total_fee, 0);
     }
 }

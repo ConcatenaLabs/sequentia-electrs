@@ -180,6 +180,51 @@ rust-elements 0.26.1 misparses Sequentia data:
     (`tests/fixtures/sequentia-testnet-block-7454.bin`), plus rejection of
     leader-only and 64-byte-MuSig2 solutions.
 
+- `src/elements/finality.rs`, `src/new_index/query.rs`, `src/bin/electrs.rs`:
+  the main loop asks the node for its check of its tip's anchor against
+  Bitcoin (`getanchorstatus`) each time it brings the index up to the node's
+  tip, on a chain whose headers carry an anchor. A status's `bitcoin_anchor`
+  gains `tip_anchor_status` when that check is of the anchor the depth is
+  counted up to, and its `depth` is 0 while the node finds that anchor off
+  Bitcoin's best chain. The node reports no Bitcoin height past its tip's
+  anchor, so the depth is still counted up to that anchor.
+- `src/util/fees.rs`: on Elements, the single-number fee (`get_tx_fee`, and
+  so the mempool's fee totals and fee rates) falls back to the first asset a
+  fee is paid in when none is paid in the native asset; `fees_by_asset`
+  moved here from `src/elements/finality.rs`.
+- `src/new_index/schema.rs`, `src/new_index/mempool.rs`,
+  `src/new_index/query.rs`: `Query::lookup_txos` leaves out a previous output
+  the index does not hold (a consensus-special spend, as the indexer already
+  does) instead of stopping the process.
+- `src/elements/contracts.rs`, `src/util/lru.rs`: the registry is read with
+  connect and request timeouts; decoded transactions are kept in a cache
+  bounded by count and size that drops the least recently used; the successor
+  search is bounded per transaction (`MAX_TX_SUCCESSOR_TRIES`); an instance
+  page reads spent outputs, not the transactions that made them, and settles
+  whose a spend is before reading or decoding more.
+
+Changes to upstream behaviour that are not Sequentia-specific (they apply to
+every build):
+
+- `src/new_index/mempool.rs`, `src/new_index/query.rs`: a transaction that
+  replaces others (Replace-By-Fee) evicts them and their descendants from the
+  mempool view when it is indexed, whether it arrives through a broadcast or
+  a poll, so an outpoint never has two spenders there; removing a transaction
+  takes only the spend edges that name it, and an inconsistency is logged
+  instead of stopping the process. A mempool transaction whose previous
+  output is not known is left unindexed (and fetched again at the next poll)
+  instead of failing the whole mempool update. A broadcast transaction is
+  fetched before the mempool's write lock is taken.
+- `src/rest.rs`: requests are answered on the runtime's blocking pool, at most
+  `MAX_CONCURRENT_REQUESTS` at once and `MAX_CONCURRENT_CONTRACT_REQUESTS` of
+  them contract requests; one that waits `REQUEST_QUEUE_TIMEOUT` is answered
+  503.
+- `src/electrum/server.rs`: request lines are bounded
+  (`MAX_ELECTRUM_LINE_BYTES`), connections have read and write timeouts and
+  are capped in number (`MAX_ELECTRUM_CONNECTIONS`), and a failure to accept
+  or to start a connection's threads closes that connection instead of
+  stopping the process.
+
 See the README's "REST API" section for the integrator-facing view of these
 endpoints with live examples.
 

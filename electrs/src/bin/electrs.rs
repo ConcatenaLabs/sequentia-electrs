@@ -136,6 +136,9 @@ fn run_server(config: Arc<Config>, salt_rwlock: Arc<RwLock<String>>) -> Result<(
         asset_db,
     ));
 
+    #[cfg(feature = "sequentia")]
+    query.update_tip_anchor_check();
+
     // TODO: configuration for which servers to start
     let rest_server = rest::start(Arc::clone(&config), Arc::clone(&query));
     let electrum_server = ElectrumRPC::start(
@@ -167,6 +170,11 @@ fn run_server(config: Arc<Config>, salt_rwlock: Arc<RwLock<String>>) -> Result<(
         if current_tip != tip {
             tip = indexer.update(&daemon)?;
         };
+
+        // SEQUENTIA: the node's check of its tip's anchor against Bitcoin,
+        // renewed with the index at the node's tip.
+        #[cfg(feature = "sequentia")]
+        query.update_tip_anchor_check();
 
         // Update mempool
         if !Mempool::update(&mempool, &daemon, &tip)? {

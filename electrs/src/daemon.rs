@@ -909,6 +909,26 @@ impl Daemon {
         self.request("getanchorstatus", json!([]))
     }
 
+    // SEQUENTIA: single-attempt tip anchor status for best-effort main-loop
+    // polling. Never blocks indefinitely on a disconnected or unresponsive node:
+    // one reconnect attempt, then returns the error so indexing/sync proceeds.
+    #[cfg(feature = "sequentia")]
+    pub fn get_anchor_status_once(&self) -> Result<Value> {
+        let params = json!([]);
+        match self.handle_request("getanchorstatus", &params) {
+            Err(Error(ErrorKind::Connection(msg), _)) => {
+                {
+                    let mut conn = self.conn.lock().unwrap();
+                    *conn = conn
+                        .try_reconnect_once()
+                        .chain_err(|| format!("node unreachable: {}", msg))?;
+                }
+                self.handle_request("getanchorstatus", &params)
+            }
+            result => result,
+        }
+    }
+
     // SEQUENTIA: a block's header as the node reports it (verbose), for the
     // committee certification only the node can judge. Asked from a REST
     // request, so it never waits for a node that is down: one reconnect

@@ -24,7 +24,7 @@ use hyper::{body::Bytes, service::service_fn, Method, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::server::graceful::GracefulShutdown;
 use tokio::net::{TcpListener, UnixListener};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 
 use std::pin::pin;
 use std::str::FromStr;
@@ -56,6 +56,18 @@ const ADDRESS_SEARCH_LIMIT: usize = 10;
 const REQUEST_HEADER_TIMEOUT: time::Duration = time::Duration::from_secs(10);
 const REQUEST_BODY_TIMEOUT: time::Duration = time::Duration::from_secs(30);
 const MAX_BODY_SIZE: usize = 1_000_000;
+
+/// The most requests answered at once. Answering one reads the index, and may
+/// ask the node, without yielding, so each is answered on a thread of its own
+/// (the runtime's blocking pool) and the threads that accept connections and
+/// read requests are never held up by one.
+const MAX_CONCURRENT_REQUESTS: usize = 64;
+/// The most contract requests (`/contracts/...`, `/tx/:txid/contracts`)
+/// answered at once. One may decode many transactions, so they are kept to a
+/// few of the places above and cannot crowd out the rest.
+const MAX_CONCURRENT_CONTRACT_REQUESTS: usize = 4;
+/// How long a request waits for its turn before it is answered 503.
+const REQUEST_QUEUE_TIMEOUT: time::Duration = time::Duration::from_secs(30);
 
 #[cfg(feature = "liquid")]
 const ASSETS_PER_PAGE: usize = 25;
@@ -452,7 +464,7 @@ impl TransactionValue {
         #[cfg(not(feature = "sequentia"))]
         let fee = get_tx_fee(&tx, &prevouts, config.network_type);
         #[cfg(feature = "sequentia")]
-        let fees_by_asset = crate::elements::finality::fees_by_asset(&tx);
+        let fees_by_asset = crate::util::fees::fees_by_asset(&tx);
         #[cfg(feature = "sequentia")]
         let fee = fees_by_asset.first().map_or(0, |(_, v)| *v);
 
@@ -829,16 +841,106 @@ fn prepare_txs(
     values
 }
 
+/// Whether a request is for the contracts decoder: `/contracts/...` or
+/// `/tx/:txid/contracts`.
+fn is_contract_request(path: &str) -> bool {
+    let mut segments = path.split('/').skip(1);
+    match (segments.next(), segments.next(), segments.next()) {
+        (Some("contracts"), _, _) => true,
+        (Some("tx"), Some(_), Some("contracts")) => true,
+        _ => false,
+    }
+}
+
+/// Bounds how many requests are answered at once: `MAX_CONCURRENT_REQUESTS`
+/// in all, `MAX_CONCURRENT_CONTRACT_REQUESTS` of them contract requests.
+struct RequestLimiter {
+    all: Arc<Semaphore>,
+    contracts: Arc<Semaphore>,
+    queue_timeout: time::Duration,
+}
+
+/// A request's turn. Dropping it lets the next request in.
+struct RequestPermit {
+    _all: OwnedSemaphorePermit,
+    _contracts: Option<OwnedSemaphorePermit>,
+}
+
+impl RequestLimiter {
+    fn new(max: usize, max_contracts: usize, queue_timeout: time::Duration) -> Self {
+        RequestLimiter {
+            all: Arc::new(Semaphore::new(max)),
+            contracts: Arc::new(Semaphore::new(max_contracts)),
+            queue_timeout,
+        }
+    }
+
+    /// Wait for the turn of a request for `path`; an error to answer it with
+    /// if none comes in time.
+    async fn acquire(&self, path: &str) -> Result<RequestPermit, HttpError> {
+        let turn = async {
+            // A contract request waits for one of the contract places first,
+            // holding none of the others while it does.
+            let contracts = if is_contract_request(path) {
+                Some(Arc::clone(&self.contracts).acquire_owned().await)
+            } else {
+                None
+            };
+            let all = Arc::clone(&self.all).acquire_owned().await;
+            RequestPermit {
+                _all: all.expect("the semaphore is never closed"),
+                _contracts: contracts.map(|c| c.expect("the semaphore is never closed")),
+            }
+        };
+        tokio::time::timeout(self.queue_timeout, turn)
+            .await
+            .map_err(|_| {
+                HttpError(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Server busy, try again later".to_string(),
+                )
+            })
+    }
+}
+
+/// Answer a request on the blocking pool, once its turn comes.
+async fn handle_request_in_turn(
+    limiter: &RequestLimiter,
+    method: Method,
+    uri: hyper::Uri,
+    body: Bytes,
+    query: Arc<Query>,
+    config: Arc<Config>,
+) -> Result<Response<Full<Bytes>>, HttpError> {
+    let permit = limiter.acquire(uri.path()).await?;
+    tokio::task::spawn_blocking(move || {
+        // Held until the answer is ready, also when the client has gone and
+        // nothing waits for it: the work is still being done.
+        let _permit = permit;
+        handle_request(method, uri, body, &query, &config)
+    })
+    .await
+    .unwrap_or_else(|e| {
+        error!("request handler failed: {}", e);
+        Err(HttpError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Internal server error".to_string(),
+        ))
+    })
+}
+
 fn spawn_conn(
     stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     query: Arc<Query>,
     config: Arc<Config>,
+    limiter: Arc<RequestLimiter>,
     graceful: &GracefulShutdown,
 ) {
     let io = TokioIo::new(stream);
     let service = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
         let query = Arc::clone(&query);
         let config = Arc::clone(&config);
+        let limiter = Arc::clone(&limiter);
 
         async move {
             let method = req.method().clone();
@@ -853,7 +955,15 @@ fn spawn_conn(
 
             let resp_result = match body_result {
                 Ok(Ok(collected)) => {
-                    handle_request(method, uri, collected.to_bytes(), &query, &config)
+                    handle_request_in_turn(
+                        &limiter,
+                        method,
+                        uri,
+                        collected.to_bytes(),
+                        query,
+                        Arc::clone(&config),
+                    )
+                    .await
                 }
                 // Inner Err by http_body_util::Limited, either a LengthLimitError or an error by the underlying body stream
                 Ok(Err(e)) if e.is::<LengthLimitError>() => Err(HttpError(
@@ -902,6 +1012,11 @@ async fn run_server(config: Arc<Config>, query: Arc<Query>, rx: oneshot::Receive
     let socket_file = &config.http_socket_file;
 
     let graceful = GracefulShutdown::new();
+    let limiter = Arc::new(RequestLimiter::new(
+        MAX_CONCURRENT_REQUESTS,
+        MAX_CONCURRENT_CONTRACT_REQUESTS,
+        REQUEST_QUEUE_TIMEOUT,
+    ));
     let mut signal = pin!(async {
         rx.await.ok();
     });
@@ -922,8 +1037,11 @@ async fn run_server(config: Arc<Config>, query: Arc<Query>, rx: oneshot::Receive
                     result = listener.accept() => {
                         match result {
                             Ok((stream, _)) => {
-                                stream.set_nodelay(true).expect("failed to set TCP_NODELAY");
-                                spawn_conn(stream, Arc::clone(&query), Arc::clone(&config),  &graceful);
+                                // A connection already reset by its client is not worth going down for.
+                                if let Err(e) = stream.set_nodelay(true) {
+                                    debug!("failed to set TCP_NODELAY: {}", e);
+                                }
+                                spawn_conn(stream, Arc::clone(&query), Arc::clone(&config), Arc::clone(&limiter), &graceful);
                             }
                             Err(e) => warn!("accept error: {}", e),
                         }
@@ -947,7 +1065,7 @@ async fn run_server(config: Arc<Config>, query: Arc<Query>, rx: oneshot::Receive
                 tokio::select! {
                     result = listener.accept() => {
                         match result {
-                            Ok((stream, _)) => spawn_conn(stream, Arc::clone(&query), Arc::clone(&config),  &graceful),
+                            Ok((stream, _)) => spawn_conn(stream, Arc::clone(&query), Arc::clone(&config), Arc::clone(&limiter), &graceful),
                             Err(e) => warn!("accept error: {}", e),
                         }
                     }
@@ -1876,9 +1994,93 @@ impl From<address::AddressError> for HttpError {
 
 #[cfg(test)]
 mod tests {
-    use crate::rest::HttpError;
+    use crate::rest::{is_contract_request, HttpError, RequestLimiter};
+    use hyper::StatusCode;
     use serde_json::Value;
     use std::collections::HashMap;
+    use std::time::Duration;
+
+    #[test]
+    fn test_is_contract_request() {
+        for path in [
+            "/contracts/templates",
+            "/contracts/00ff/spends",
+            "/contracts/00ff/instance/abcd",
+            "/contracts",
+            "/tx/00ff/contracts",
+        ]
+        .iter()
+        {
+            assert!(is_contract_request(path), "{}", path);
+        }
+        for path in [
+            "/",
+            "/tx/00ff",
+            "/tx/00ff/status",
+            "/tx/contracts",
+            "/blocks/tip/height",
+            "/address/contracts/txs",
+            "/block/00ff/contracts",
+            "contracts",
+        ]
+        .iter()
+        {
+            assert!(!is_contract_request(path), "{}", path);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_contract_requests_do_not_crowd_out_the_rest() {
+        let limiter = RequestLimiter::new(3, 1, Duration::from_millis(50));
+
+        // One contract request is being answered: the next waits, and is told
+        // the server is busy when its turn does not come ...
+        let contract = limiter.acquire("/contracts/00ff/spends").await.unwrap();
+        let busy = limiter.acquire("/tx/00ff/contracts").await.err().unwrap();
+        assert_eq!(busy.0, StatusCode::SERVICE_UNAVAILABLE);
+        // ... while other requests are answered, up to the limit on them all
+        // (the contract request counts towards it) ...
+        let first = limiter.acquire("/tx/00ff").await.unwrap();
+        let second = limiter.acquire("/blocks/tip/height").await.unwrap();
+        let busy = limiter.acquire("/tx/00ff/status").await.err().unwrap();
+        assert_eq!(busy.0, StatusCode::SERVICE_UNAVAILABLE);
+        // ... and a contract request that waited held none of their places.
+        assert_eq!(limiter.all.available_permits(), 0);
+        drop(first);
+        assert_eq!(limiter.all.available_permits(), 1);
+
+        // Its turn comes when the one before it is done.
+        drop(contract);
+        let contract = limiter.acquire("/tx/00ff/contracts").await.unwrap();
+        drop((contract, second));
+        assert_eq!(limiter.all.available_permits(), 3);
+        assert_eq!(limiter.contracts.available_permits(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn test_a_waiting_request_takes_the_place_that_frees() {
+        let limiter = std::sync::Arc::new(RequestLimiter::new(1, 1, Duration::from_secs(30)));
+        let held = limiter.acquire("/tx/00ff").await.unwrap();
+
+        // The answer is worked out on the blocking pool, holding its place
+        // until it is done; the request behind it waits meanwhile, without
+        // holding up the thread that serves them both.
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let work = tokio::task::spawn_blocking(move || {
+            let _held = held;
+            released.recv().unwrap();
+        });
+        let waiting = {
+            let limiter = std::sync::Arc::clone(&limiter);
+            tokio::spawn(async move { limiter.acquire("/tx/00ff").await.map(|_| ()) })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiting.is_finished());
+
+        release.send(()).unwrap();
+        work.await.unwrap();
+        assert!(waiting.await.unwrap().is_ok());
+    }
 
     #[test]
     fn test_parse_query_param() {
