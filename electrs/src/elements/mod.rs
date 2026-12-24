@@ -39,12 +39,16 @@ impl IssuanceValue {
     /// and that descriptor lives in a declaration output of this very
     /// transaction, so the id is only derivable with the outputs in hand.
     /// Without them this reported an asset that does not exist.
-    pub fn from_txin(txin: &TxIn, outputs: &[elements::TxOut]) -> Self {
+    pub fn from_txin(
+        txin: &TxIn,
+        outputs: &[elements::TxOut],
+        supervision_in_force: bool,
+    ) -> Self {
         let issuance = &txin.asset_issuance;
         let is_reissuance = issuance.asset_blinding_nonce != ZERO_TWEAK;
 
         let asset_entropy =
-            crate::elements::asset::get_issuance_entropy_in_tx(txin, outputs)
+            crate::elements::asset::get_issuance_entropy_in_tx(txin, outputs, supervision_in_force)
                 .expect("invalid issuance");
         let asset_id = AssetId::from_entropy(asset_entropy);
 

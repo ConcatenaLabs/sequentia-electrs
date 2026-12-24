@@ -84,6 +84,8 @@ pub struct Config {
     pub parent_network: BNetwork,
     #[cfg(feature = "liquid")]
     pub asset_db_path: Option<PathBuf>,
+    #[cfg(feature = "liquid")]
+    pub supervised_assets_height: u32,
     /// SEQUENTIA: the registry whose verified contract templates name the
     /// contract spends the API decodes.
     #[cfg(feature = "sequentia")]
@@ -334,6 +336,14 @@ impl Config {
 
         #[cfg(feature = "sequentia")]
         let args = args.arg(
+            Arg::with_name("supervised_assets_height")
+                .long("supervised-assets-height")
+                .help("Activation height for supervised asset id derivation (default 94600 on sequentiatest, 1 on liquidregtest, 0 disables; changing this requires a reindex)")
+                .takes_value(true),
+        );
+
+        #[cfg(feature = "sequentia")]
+        let args = args.arg(
             Arg::with_name("contract_registry_url")
                 .long("contract-registry-url")
                 .help("Base URL of a Sequentia registry (for example http://127.0.0.1:8090); its verified contract templates name the contract spends served at /tx/:txid/contracts and /contracts/")
@@ -378,6 +388,16 @@ impl Config {
 
         #[cfg(feature = "liquid")]
         let asset_db_path = m.value_of("asset_db_path").map(PathBuf::from);
+        #[cfg(all(feature = "liquid", not(feature = "sequentia")))]
+        let supervised_assets_height = network_type.default_supervised_assets_height();
+        #[cfg(feature = "sequentia")]
+        let supervised_assets_height = m
+            .value_of("supervised_assets_height")
+            .map(|s| {
+                s.parse::<u32>()
+                    .expect("invalid --supervised-assets-height")
+            })
+            .unwrap_or_else(|| network_type.default_supervised_assets_height());
         #[cfg(feature = "sequentia")]
         let contract_registry_url = m.value_of("contract_registry_url").map(|s| s.to_string());
         #[cfg(feature = "sequentia")]
@@ -598,6 +618,8 @@ impl Config {
             parent_network,
             #[cfg(feature = "liquid")]
             asset_db_path,
+            #[cfg(feature = "liquid")]
+            supervised_assets_height,
             #[cfg(feature = "sequentia")]
             contract_registry_url,
 

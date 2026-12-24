@@ -439,8 +439,14 @@ impl TransactionValue {
         blockid: Option<BlockId>,
         txos: &HashMap<OutPoint, TxOut>,
         config: &Config,
+        #[cfg(feature = "liquid")] next_height: u32,
     ) -> Self {
         let prevouts = extract_tx_prevouts(&tx, &txos, true);
+        #[cfg(feature = "liquid")]
+        let supervision_in_force = {
+            let height = blockid.as_ref().map_or(next_height, |b| b.height as u32);
+            crate::elements::asset::supervision_active(config.supervised_assets_height, height)
+        };
         let vins: Vec<TxInValue> = tx
             .input
             .iter()
@@ -452,6 +458,8 @@ impl TransactionValue {
                     config,
                     #[cfg(feature = "liquid")]
                     &tx.output,
+                    #[cfg(feature = "liquid")]
+                    supervision_in_force,
                 )
             })
             .collect();
@@ -544,7 +552,13 @@ struct TxInValue {
 }
 
 impl TxInValue {
-    fn new(txin: &TxIn, prevout: Option<&TxOut>, config: &Config, #[cfg(feature = "liquid")] outputs: &[TxOut]) -> Self {
+    fn new(
+        txin: &TxIn,
+        prevout: Option<&TxOut>,
+        config: &Config,
+        #[cfg(feature = "liquid")] outputs: &[TxOut],
+        #[cfg(feature = "liquid")] supervision_in_force: bool,
+    ) -> Self {
         let witness = &txin.witness;
         #[cfg(feature = "liquid")]
         let witness = &witness.script_witness;
@@ -586,7 +600,7 @@ impl TxInValue {
             is_pegin: txin.is_pegin,
             #[cfg(feature = "liquid")]
             issuance: if txin.has_issuance() {
-                Some(IssuanceValue::from_txin(txin, outputs))
+                Some(IssuanceValue::from_txin(txin, outputs, supervision_in_force))
             } else {
                 None
             },
@@ -825,11 +839,22 @@ fn prepare_txs(
         .collect();
 
     let prevouts = query.lookup_txos(outpoints);
+    #[cfg(feature = "liquid")]
+    let next_height = query.chain().tip_height().map_or(0, |h| h.saturating_add(1));
 
     #[cfg_attr(not(feature = "sequentia"), allow(unused_mut))]
     let mut values: Vec<TransactionValue> = txs
         .into_iter()
-        .map(|(tx, blockid)| TransactionValue::new(tx, blockid, &prevouts, config))
+        .map(|(tx, blockid)| {
+            TransactionValue::new(
+                tx,
+                blockid,
+                &prevouts,
+                config,
+                #[cfg(feature = "liquid")]
+                next_height,
+            )
+        })
         .collect();
     // SEQUENTIA: each confirmed status with its block's anchor and certification.
     #[cfg(feature = "sequentia")]

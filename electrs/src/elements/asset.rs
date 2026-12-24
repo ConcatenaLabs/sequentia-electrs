@@ -5,6 +5,8 @@ use bitcoin::hashes::{sha256, sha256d, Hash};
 use std::io::Write;
 use elements::confidential::{Asset, Value};
 use elements::encode::{deserialize, serialize, Encodable};
+use elements::opcodes;
+use elements::script::Instruction;
 use elements::secp256k1_zkp::ZERO_TWEAK;
 use elements::{issuance::ContractHash, AssetId, AssetIssuance, OutPoint, Transaction, TxIn};
 
@@ -183,9 +185,12 @@ pub fn index_confirmed_tx_assets(
     confirmed_height: u32,
     network: Network,
     parent_network: BNetwork,
+    supervised_assets_height: u32,
     rows: &mut Vec<DBRow>,
 ) {
-    let (history, issuances) = index_tx_assets(tx, network, parent_network);
+    let supervision_in_force = supervision_active(supervised_assets_height, confirmed_height);
+    let (history, issuances) =
+        index_tx_assets(tx, network, parent_network, supervision_in_force);
 
     rows.extend(
         history.into_iter().map(|(asset_id, info)| {
@@ -207,10 +212,12 @@ pub fn index_mempool_tx_assets(
     tx: &Transaction,
     network: Network,
     parent_network: BNetwork,
+    supervision_in_force: bool,
     asset_history: &mut HashMap<AssetId, Vec<TxHistoryInfo>>,
     asset_issuance: &mut HashMap<AssetId, AssetRow>,
 ) {
-    let (history, issuances) = index_tx_assets(tx, network, parent_network);
+    let (history, issuances) =
+        index_tx_assets(tx, network, parent_network, supervision_in_force);
     for (asset_id, info) in history {
         asset_history
             .entry(asset_id)
@@ -245,6 +252,7 @@ fn index_tx_assets(
     tx: &Transaction,
     network: Network,
     parent_network: BNetwork,
+    supervision_in_force: bool,
 ) -> (Vec<(AssetId, TxHistoryInfo)>, Vec<(AssetId, AssetRow)>) {
     let mut history = vec![];
     let mut issuances = vec![];
@@ -291,7 +299,8 @@ fn index_tx_assets(
             let is_reissuance = txi.asset_issuance.asset_blinding_nonce != ZERO_TWEAK;
 
             let asset_entropy =
-                get_issuance_entropy_in_tx(txi, &tx.output).expect("invalid issuance");
+                get_issuance_entropy_in_tx(txi, &tx.output, supervision_in_force)
+                    .expect("invalid issuance");
             let asset_id = AssetId::from_entropy(asset_entropy);
 
             let issued_amount = match txi.asset_issuance.amount {
@@ -421,36 +430,54 @@ pub fn lookup_asset(
 const SUPERVISION_MARKER: &[u8; 6] = b"SEQSUP";
 const SUPERVISION_DESCRIPTOR_LEN: usize = 67;
 
+/// Whether supervised asset id derivation is active at `height`.
+/// Mirrors `SupervisionActive(height)` in Sequentia `src/supervision.h`:
+/// activation height 0 disables the rule; a positive height activates from that height onward.
+pub fn supervision_active(activation_height: u32, height: u32) -> bool {
+    activation_height > 0 && height >= activation_height
+}
+
+/// Parse a supervision declaration output, accepting any valid script push form
+/// (direct push, OP_PUSHDATA1, OP_PUSHDATA2, OP_PUSHDATA4), matching
+/// `ParseSupervisionScript` in Sequentia `src/supervision.cpp`.
 fn parse_supervision_declaration(script: &elements::Script) -> Option<(AssetId, Vec<u8>)> {
-    let b = script.as_bytes();
-    // 1+6 marker push, OP_DROP, 1+32 asset, OP_DROP, 1+67 descriptor, OP_DROP, OP_RETURN
-    let expected = 7 + 1 + 33 + 1 + 1 + SUPERVISION_DESCRIPTOR_LEN + 1 + 1;
-    if b.len() != expected {
+    let mut iter = script.instructions();
+    match iter.next()? {
+        Ok(Instruction::PushBytes(b)) if b == SUPERVISION_MARKER => {}
+        _ => return None,
+    }
+    match iter.next()? {
+        Ok(Instruction::Op(opcodes::all::OP_DROP)) => {}
+        _ => return None,
+    }
+    let asset = match iter.next()? {
+        Ok(Instruction::PushBytes(b)) if b.len() == 32 => {
+            if b.iter().all(|&byte| byte == 0) {
+                return None;
+            }
+            AssetId::from_slice(b).ok()?
+        }
+        _ => return None,
+    };
+    match iter.next()? {
+        Ok(Instruction::Op(opcodes::all::OP_DROP)) => {}
+        _ => return None,
+    }
+    let descriptor = match iter.next()? {
+        Ok(Instruction::PushBytes(b)) if b.len() == SUPERVISION_DESCRIPTOR_LEN => b.to_vec(),
+        _ => return None,
+    };
+    match iter.next()? {
+        Ok(Instruction::Op(opcodes::all::OP_DROP)) => {}
+        _ => return None,
+    }
+    match iter.next()? {
+        Ok(Instruction::Op(opcodes::all::OP_RETURN)) => {}
+        _ => return None,
+    }
+    if iter.next().is_some() {
         return None;
     }
-    if b[0] != 6 || &b[1..7] != SUPERVISION_MARKER {
-        return None;
-    }
-    if b[7] != 0x75 {
-        return None; // OP_DROP
-    }
-    if b[8] != 32 {
-        return None;
-    }
-    let mut asset_bytes = [0u8; 32];
-    asset_bytes.copy_from_slice(&b[9..41]);
-    if b[41] != 0x75 {
-        return None;
-    }
-    if b[42] != SUPERVISION_DESCRIPTOR_LEN as u8 {
-        return None;
-    }
-    let descriptor = b[43..43 + SUPERVISION_DESCRIPTOR_LEN].to_vec();
-    let rest = 43 + SUPERVISION_DESCRIPTOR_LEN;
-    if b[rest] != 0x75 || b[rest + 1] != 0x6a {
-        return None; // OP_DROP OP_RETURN
-    }
-    let asset = AssetId::from_slice(&asset_bytes).ok()?;
     Some((asset, descriptor))
 }
 
@@ -485,11 +512,13 @@ fn supervised_asset_entropy(
 /// A supervised issuance carries its declaration in an output of its OWN
 /// transaction, so the derivation is only recoverable with the outputs in hand.
 /// The declaration names the asset it belongs to, and the supervised derivation
-/// is adopted only when it reproduces that asset, so a transaction carrying
+/// is adopted only when supervision is active at the transaction's height and
+/// it reproduces that asset, so a pre-activation transaction or one carrying
 /// somebody else's declaration cannot mislabel an ordinary issuance.
 pub fn get_issuance_entropy_in_tx(
     txin: &TxIn,
     outputs: &[elements::TxOut],
+    supervision_in_force: bool,
 ) -> Result<sha256::Midstate> {
     if !txin.has_issuance() {
         bail!("input has no issuance");
@@ -501,6 +530,9 @@ pub fn get_issuance_entropy_in_tx(
         let contract_hash = ContractHash::from_slice(&txin.asset_issuance.asset_entropy)
             .chain_err(|| "invalid entropy (contract hash)")?;
         let plain = AssetId::generate_asset_entropy(txin.previous_output, contract_hash);
+        if !supervision_in_force {
+            return Ok(plain);
+        }
         let mut chosen = plain;
         for out in outputs {
             if let Some((declared, descriptor)) = parse_supervision_declaration(&out.script_pubkey) {
@@ -754,7 +786,9 @@ fn apply_pegged_asset_stats(
 #[cfg(test)]
 mod supervision_tests {
     use super::*;
+    use crate::elements::IssuanceValue;
     use bitcoin::hex::FromHex;
+    use std::convert::TryInto;
 
     fn unhex(s: &str) -> Vec<u8> {
         Vec::<u8>::from_hex(s).unwrap()
@@ -775,10 +809,83 @@ mod supervision_tests {
     const PREVOUT_VOUT: u32 = 0;
     const ENTROPY: &str = "a421115d5271b0e801f66251c26d0a06792028cc4ac5cee6413a08cbfca30813";
     const REAL_ASSET: &str = "4e66ab9e583c2be736a660e50698a080bcc7d9686dc5867eb3b1ec3043cc229c";
+    const REAL_TOKEN: &str = "e961295917dd8d51ea1088b35d31aeeda30871bb6b3f6ce97c639968466921fe";
+    const PLAIN_ENTROPY: &str = "ecfa2912292cea43735d35e9fc4903a3fda4fa725d03a851efca24ec0e8f6d75";
+    const PLAIN_ASSET: &str = "0c25f5b920d5b8979e87b7d80f333b9e8295d5a369712e3c5836ee0fcfe6393a";
+    const PLAIN_TOKEN: &str = "69b078fb44309a544e819750160a098b9a501ef2f9f3b8503d50eb2525f6d3b5";
     const DECLARATION_SPK: &str = "0653455153555075209c22cc4330ecb1b37e86c56d68d9c7bc80a09806e560a636e72b3c589eab664e7543010200798e203fd6088dc3fc1155b2a1c4eefa8757af9ea60e1140a7ea3ecc0b64507a6a5a15001e0532b7fcb5b8dc37163b316bd5ab545a2f0ae83a7b796f861c38f2756a";
+
+    // Second golden vector with a non-zero contract hash (SHA256("sequentia-supervised-test-contract"))
+    // and the same prevout and descriptor.
+    const NONZERO_CONTRACT_HASH: &str =
+        "f978e69c5d901e07bbd2e282409179060c5c0a8d46a6aadc2d9646d246bb33c0";
+    const NONZERO_SUPERVISED_ENTROPY: &str =
+        "c2e5954909a23c50a8c8bdd351196cb617970a03fde9244984b525c549f7a4a5";
+    const NONZERO_SUPERVISED_ASSET: &str =
+        "605038ab1abd1bc5a293ad77cbd35e7e8d79d0f5b82ba024327d1c75bcb1cd6e";
+    const NONZERO_SUPERVISED_TOKEN: &str =
+        "e97f712a07431747c6570d09dd4c8ba466d51c1120aa38e5c77206a9e439c6fc";
+    const NONZERO_PLAIN_ENTROPY: &str =
+        "f268839b490ccdc528c2ccfd3aa25d386be8eb8574a884eed06119b26a6e705a";
+    const NONZERO_PLAIN_ASSET: &str =
+        "af5a017b1775bb359c17d0db5f0d283d6091c0fa3142e6ed40e51615ed53d048";
+
+    #[derive(Clone, Copy)]
+    enum PushForm {
+        Direct,
+        PushData1,
+        PushData2,
+        PushData4,
+    }
+
+    fn push_bytes_with(buf: &mut Vec<u8>, data: &[u8], form: PushForm) {
+        match form {
+            PushForm::Direct => {
+                assert!(data.len() <= 75);
+                buf.push(data.len() as u8);
+            }
+            PushForm::PushData1 => {
+                buf.push(opcodes::all::OP_PUSHDATA1.into_u8());
+                buf.push(data.len() as u8);
+            }
+            PushForm::PushData2 => {
+                buf.push(opcodes::all::OP_PUSHDATA2.into_u8());
+                buf.extend_from_slice(&(data.len() as u16).to_le_bytes());
+            }
+            PushForm::PushData4 => {
+                buf.push(opcodes::all::OP_PUSHDATA4.into_u8());
+                buf.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            }
+        }
+        buf.extend_from_slice(data);
+    }
+
+    fn build_declaration_script(
+        asset: &AssetId,
+        descriptor: &[u8],
+        marker_form: PushForm,
+        asset_form: PushForm,
+        descriptor_form: PushForm,
+    ) -> elements::Script {
+        let mut raw = Vec::new();
+        push_bytes_with(&mut raw, SUPERVISION_MARKER, marker_form);
+        raw.push(opcodes::all::OP_DROP.into_u8());
+        push_bytes_with(&mut raw, &asset.into_inner()[..], asset_form);
+        raw.push(opcodes::all::OP_DROP.into_u8());
+        push_bytes_with(&mut raw, descriptor, descriptor_form);
+        raw.push(opcodes::all::OP_DROP.into_u8());
+        raw.push(opcodes::all::OP_RETURN.into_u8());
+        elements::Script::from(raw)
+    }
 
     fn declaration_script() -> elements::Script {
         elements::Script::from(unhex(DECLARATION_SPK))
+    }
+
+    fn sample_descriptor() -> Vec<u8> {
+        parse_supervision_declaration(&declaration_script())
+            .expect("golden vector parses")
+            .1
     }
 
     fn prevout() -> elements::OutPoint {
@@ -790,6 +897,34 @@ mod supervision_tests {
 
     fn contract_hash() -> ContractHash {
         ContractHash::from_slice(&[0u8; 32]).unwrap()
+    }
+
+    fn make_issuance_tx(
+        contract_bytes: [u8; 32],
+        declaration: Option<elements::Script>,
+    ) -> Transaction {
+        let mut txin = TxIn::default();
+        txin.previous_output = prevout();
+        txin.asset_issuance = AssetIssuance {
+            asset_blinding_nonce: ZERO_TWEAK,
+            asset_entropy: contract_bytes,
+            amount: Value::Null,
+            inflation_keys: Value::Explicit(1),
+            #[cfg(feature = "sequentia")]
+            denomination: 0,
+        };
+        let mut output = vec![];
+        if let Some(script_pubkey) = declaration {
+            let mut txout = elements::TxOut::default();
+            txout.script_pubkey = script_pubkey;
+            output.push(txout);
+        }
+        Transaction {
+            version: 2,
+            lock_time: elements::LockTime::ZERO,
+            input: vec![txin],
+            output,
+        }
     }
 
     #[test]
@@ -805,6 +940,42 @@ mod supervision_tests {
     }
 
     #[test]
+    fn parses_non_minimal_push_forms_like_the_node() {
+        let (expected_asset, expected_descriptor) =
+            parse_supervision_declaration(&declaration_script()).unwrap();
+
+        let combinations = [
+            (PushForm::Direct, PushForm::Direct, PushForm::Direct),
+            (PushForm::PushData1, PushForm::Direct, PushForm::Direct),
+            (PushForm::Direct, PushForm::PushData1, PushForm::Direct),
+            (PushForm::Direct, PushForm::Direct, PushForm::PushData1),
+            (PushForm::PushData1, PushForm::PushData1, PushForm::PushData1),
+            (PushForm::PushData2, PushForm::PushData2, PushForm::PushData2),
+            (PushForm::PushData4, PushForm::PushData4, PushForm::PushData4),
+            (PushForm::PushData1, PushForm::PushData2, PushForm::PushData4),
+        ];
+
+        for (mf, af, df) in combinations {
+            let script =
+                build_declaration_script(&expected_asset, &expected_descriptor, mf, af, df);
+            let (asset, descriptor) =
+                parse_supervision_declaration(&script).expect("non-minimal push form should parse");
+            assert_eq!(asset, expected_asset);
+            assert_eq!(descriptor, expected_descriptor);
+
+            // End-to-end derivation through get_issuance_entropy_in_tx yields the exact supervised asset.
+            let tx = make_issuance_tx([0u8; 32], Some(script));
+            let entropy = get_issuance_entropy_in_tx(&tx.input[0], &tx.output, true).unwrap();
+            assert_eq!(entropy.to_string(), ENTROPY);
+            assert_eq!(AssetId::from_entropy(entropy).to_string(), REAL_ASSET);
+            assert_eq!(
+                AssetId::reissuance_token_from_entropy(entropy, false).to_string(),
+                REAL_TOKEN
+            );
+        }
+    }
+
+    #[test]
     fn derives_the_asset_the_chain_actually_created() {
         let (declared, descriptor) =
             parse_supervision_declaration(&declaration_script()).unwrap();
@@ -812,14 +983,63 @@ mod supervision_tests {
         assert_eq!(entropy.to_string(), ENTROPY);
         assert_eq!(AssetId::from_entropy(entropy).to_string(), REAL_ASSET);
         assert_eq!(AssetId::from_entropy(entropy), declared);
+        assert_eq!(
+            AssetId::reissuance_token_from_entropy(entropy, false).to_string(),
+            REAL_TOKEN
+        );
     }
 
     #[test]
-    fn the_plain_derivation_gives_a_different_asset() {
-        // The whole point: with only two leaves the indexer files this issuance
-        // under an id that exists nowhere on the chain.
-        let plain = AssetId::generate_asset_entropy(prevout(), contract_hash());
-        assert_ne!(AssetId::from_entropy(plain).to_string(), REAL_ASSET);
+    fn golden_unsupervised_vs_supervised_zero_and_nonzero_contract_hash() {
+        // Zero contract hash: unsupervised vs supervised
+        let plain0 = AssetId::generate_asset_entropy(prevout(), contract_hash());
+        assert_eq!(plain0.to_string(), PLAIN_ENTROPY);
+        assert_eq!(AssetId::from_entropy(plain0).to_string(), PLAIN_ASSET);
+        assert_eq!(
+            AssetId::reissuance_token_from_entropy(plain0, false).to_string(),
+            PLAIN_TOKEN
+        );
+        assert_ne!(AssetId::from_entropy(plain0).to_string(), REAL_ASSET);
+
+        // Non-zero contract hash: unsupervised vs supervised
+        let ch_bytes: [u8; 32] = unhex(NONZERO_CONTRACT_HASH).try_into().unwrap();
+        let ch = ContractHash::from_byte_array(ch_bytes);
+        let plain1 = AssetId::generate_asset_entropy(prevout(), ch);
+        assert_eq!(plain1.to_string(), NONZERO_PLAIN_ENTROPY);
+        assert_eq!(AssetId::from_entropy(plain1).to_string(), NONZERO_PLAIN_ASSET);
+
+        let descriptor = sample_descriptor();
+        let sup1 = supervised_asset_entropy(prevout(), ch, &descriptor);
+        assert_eq!(sup1.to_string(), NONZERO_SUPERVISED_ENTROPY);
+        let sup1_asset = AssetId::from_entropy(sup1);
+        assert_eq!(sup1_asset.to_string(), NONZERO_SUPERVISED_ASSET);
+        assert_eq!(
+            AssetId::reissuance_token_from_entropy(sup1, false).to_string(),
+            NONZERO_SUPERVISED_TOKEN
+        );
+        assert_ne!(sup1_asset, AssetId::from_entropy(plain1));
+
+        // Verify full tx derivation with OP_PUSHDATA1 marker on non-zero contract hash
+        let script = build_declaration_script(
+            &sup1_asset,
+            &descriptor,
+            PushForm::PushData1,
+            PushForm::Direct,
+            PushForm::Direct,
+        );
+        let tx = make_issuance_tx(ch_bytes, Some(script));
+        let active_entropy = get_issuance_entropy_in_tx(&tx.input[0], &tx.output, true).unwrap();
+        assert_eq!(active_entropy.to_string(), NONZERO_SUPERVISED_ENTROPY);
+        assert_eq!(
+            AssetId::from_entropy(active_entropy).to_string(),
+            NONZERO_SUPERVISED_ASSET
+        );
+        let inactive_entropy = get_issuance_entropy_in_tx(&tx.input[0], &tx.output, false).unwrap();
+        assert_eq!(inactive_entropy.to_string(), NONZERO_PLAIN_ENTROPY);
+        assert_eq!(
+            AssetId::from_entropy(inactive_entropy).to_string(),
+            NONZERO_PLAIN_ASSET
+        );
     }
 
     #[test]
@@ -835,6 +1055,29 @@ mod supervision_tests {
             short[..short.len() - 1].to_vec()
         ))
         .is_none());
+        // Trailing bytes after OP_RETURN.
+        let mut trailing = unhex(DECLARATION_SPK);
+        trailing.push(opcodes::all::OP_NOP.into_u8());
+        assert!(parse_supervision_declaration(&elements::Script::from(trailing)).is_none());
+        // Null (all-zero) asset id is rejected just like ParseSupervisionScript.
+        let null_asset = AssetId::from_slice(&[0u8; 32]).unwrap();
+        let null_script = build_declaration_script(
+            &null_asset,
+            &sample_descriptor(),
+            PushForm::Direct,
+            PushForm::Direct,
+            PushForm::Direct,
+        );
+        assert!(parse_supervision_declaration(&null_script).is_none());
+        // Truncated OP_PUSHDATA1 marker push.
+        let truncated_pd1 = elements::Script::from(vec![
+            opcodes::all::OP_PUSHDATA1.into_u8(),
+            6,
+            b'S',
+            b'E',
+            b'Q',
+        ]);
+        assert!(parse_supervision_declaration(&truncated_pd1).is_none());
     }
 
     #[test]
@@ -848,5 +1091,111 @@ mod supervision_tests {
         let (declared, descriptor) = parse_supervision_declaration(&script).unwrap();
         let entropy = supervised_asset_entropy(prevout(), contract_hash(), &descriptor);
         assert_ne!(AssetId::from_entropy(entropy), declared);
+
+        let tx = make_issuance_tx([0u8; 32], Some(script));
+        let chosen = get_issuance_entropy_in_tx(&tx.input[0], &tx.output, true).unwrap();
+        assert_eq!(chosen.to_string(), PLAIN_ENTROPY);
+        assert_eq!(AssetId::from_entropy(chosen).to_string(), PLAIN_ASSET);
+    }
+
+    #[test]
+    fn activation_height_gates_indexing_and_decoding() {
+        assert!(!supervision_active(0, 0));
+        assert!(!supervision_active(0, 1));
+        assert!(!supervision_active(0, 1_000_000));
+        assert!(!supervision_active(94_600, 0));
+        assert!(!supervision_active(94_600, 94_599));
+        assert!(supervision_active(94_600, 94_600));
+        assert!(supervision_active(94_600, 94_601));
+        assert!(!supervision_active(1, 0));
+        assert!(supervision_active(1, 1));
+
+        // Network defaults match Sequentia chainparams.
+        assert_eq!(Network::SequentiaTestnet.default_supervised_assets_height(), 94_600);
+        assert_eq!(Network::Liquid.default_supervised_assets_height(), 0);
+        assert_eq!(Network::LiquidTestnet.default_supervised_assets_height(), 0);
+        #[cfg(feature = "sequentia")]
+        assert_eq!(Network::LiquidRegtest.default_supervised_assets_height(), 1);
+        #[cfg(not(feature = "sequentia"))]
+        assert_eq!(Network::LiquidRegtest.default_supervised_assets_height(), 0);
+
+        // Use OP_PUSHDATA1 for the marker to test both push-form parity and height gating together.
+        let (declared, descriptor) = parse_supervision_declaration(&declaration_script()).unwrap();
+        let script = build_declaration_script(
+            &declared,
+            &descriptor,
+            PushForm::PushData1,
+            PushForm::Direct,
+            PushForm::Direct,
+        );
+        let tx = make_issuance_tx([0u8; 32], Some(script));
+
+        // Below activation height: indexed under plain asset id and plain reissuance token.
+        let mut pre_rows = vec![];
+        index_confirmed_tx_assets(
+            &tx,
+            94_599,
+            Network::SequentiaTestnet,
+            BNetwork::Regtest,
+            94_600,
+            &mut pre_rows,
+        );
+        let pre_issuance_row = pre_rows
+            .iter()
+            .find(|r| r.key.first() == Some(&b'i'))
+            .expect("issuance row present");
+        let pre_asset = AssetId::from_slice(&pre_issuance_row.key[1..]).unwrap();
+        let pre_row: AssetRow = bincode::deserialize_little(&pre_issuance_row.value).unwrap();
+        assert_eq!(pre_asset.to_string(), PLAIN_ASSET);
+        assert_eq!(parse_asset_id(&pre_row.reissuance_token).to_string(), PLAIN_TOKEN);
+
+        // At activation height: indexed under supervised asset id and supervised reissuance token.
+        let mut post_rows = vec![];
+        index_confirmed_tx_assets(
+            &tx,
+            94_600,
+            Network::SequentiaTestnet,
+            BNetwork::Regtest,
+            94_600,
+            &mut post_rows,
+        );
+        let post_issuance_row = post_rows
+            .iter()
+            .find(|r| r.key.first() == Some(&b'i'))
+            .expect("issuance row present");
+        let post_asset = AssetId::from_slice(&post_issuance_row.key[1..]).unwrap();
+        let post_row: AssetRow = bincode::deserialize_little(&post_issuance_row.value).unwrap();
+        assert_eq!(post_asset.to_string(), REAL_ASSET);
+        assert_eq!(parse_asset_id(&post_row.reissuance_token).to_string(), REAL_TOKEN);
+
+        // REST IssuanceValue decoding agrees on both sides of the boundary.
+        let pre_val = IssuanceValue::from_txin(&tx.input[0], &tx.output, false);
+        assert_eq!(pre_val.asset_id.to_string(), PLAIN_ASSET);
+        assert_eq!(pre_val.asset_entropy.to_string(), PLAIN_ENTROPY);
+
+        let post_val = IssuanceValue::from_txin(&tx.input[0], &tx.output, true);
+        assert_eq!(post_val.asset_id.to_string(), REAL_ASSET);
+        assert_eq!(post_val.asset_entropy.to_string(), ENTROPY);
+
+        // Reissuance quotes the supervised entropy directly and resolves identically
+        // regardless of supervision_in_force.
+        let mut reissue_txin = TxIn::default();
+        reissue_txin.previous_output = prevout();
+        let mut nonce_bytes = [0u8; 32];
+        nonce_bytes[0] = 1;
+        let supervised_midstate: sha256::Midstate = ENTROPY.parse().unwrap();
+        reissue_txin.asset_issuance = AssetIssuance {
+            asset_blinding_nonce: elements::secp256k1_zkp::Tweak::from_slice(&nonce_bytes).unwrap(),
+            asset_entropy: supervised_midstate.to_byte_array(),
+            amount: Value::Explicit(500),
+            inflation_keys: Value::Null,
+            #[cfg(feature = "sequentia")]
+            denomination: 0,
+        };
+        for active in [false, true] {
+            let e = get_issuance_entropy_in_tx(&reissue_txin, &[], active).unwrap();
+            assert_eq!(e.to_string(), ENTROPY);
+            assert_eq!(AssetId::from_entropy(e).to_string(), REAL_ASSET);
+        }
     }
 }
