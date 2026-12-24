@@ -217,6 +217,8 @@ struct IndexerConfig {
     block_batch_size: usize,
     #[cfg(feature = "liquid")]
     parent_network: crate::chain::BNetwork,
+    #[cfg(feature = "liquid")]
+    supervised_assets_height: u32,
 }
 
 impl From<&Config> for IndexerConfig {
@@ -229,6 +231,8 @@ impl From<&Config> for IndexerConfig {
             block_batch_size: config.initial_sync_batch_size,
             #[cfg(feature = "liquid")]
             parent_network: config.parent_network,
+            #[cfg(feature = "liquid")]
+            supervised_assets_height: config.supervised_assets_height,
         }
     }
 }
@@ -1041,6 +1045,17 @@ impl ChainQuery {
         self.store.indexed_headers.read().unwrap().best_height()
     }
 
+    /// Get the chain tip height, or None before any block is indexed.
+    #[cfg(feature = "liquid")]
+    pub fn tip_height(&self) -> Option<u32> {
+        let headers = self.store.indexed_headers.read().unwrap();
+        if headers.is_empty() {
+            None
+        } else {
+            Some(headers.best_height() as u32)
+        }
+    }
+
     pub fn best_hash(&self) -> BlockHash {
         *self.store.indexed_headers.read().unwrap().tip()
     }
@@ -1505,6 +1520,7 @@ fn index_transaction(
         confirmed_height,
         iconfig.network,
         iconfig.parent_network,
+        iconfig.supervised_assets_height,
         rows,
     );
 }

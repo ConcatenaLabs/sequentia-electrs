@@ -40,11 +40,19 @@ const BACKLOG_STATS_TTL: u64 = 10;
 trait ConfirmedTxos: Send + Sync {
     /// The outputs among `outpoints` that are confirmed; the others are left out.
     fn lookup_available_txos(&self, outpoints: BTreeSet<OutPoint>) -> HashMap<OutPoint, TxOut>;
+    /// Current indexed tip height, or None before any block is indexed.
+    #[cfg(feature = "liquid")]
+    fn tip_height(&self) -> Option<u32>;
 }
 
 impl ConfirmedTxos for ChainQuery {
     fn lookup_available_txos(&self, outpoints: BTreeSet<OutPoint>) -> HashMap<OutPoint, TxOut> {
         ChainQuery::lookup_available_txos(self, outpoints)
+    }
+
+    #[cfg(feature = "liquid")]
+    fn tip_height(&self) -> Option<u32> {
+        ChainQuery::tip_height(self)
     }
 }
 
@@ -54,6 +62,8 @@ struct MempoolConfig {
     index_unspendables: bool,
     #[cfg(feature = "liquid")]
     parent_network: BNetwork,
+    #[cfg(feature = "liquid")]
+    supervised_assets_height: u32,
 }
 
 impl From<&Config> for MempoolConfig {
@@ -63,6 +73,8 @@ impl From<&Config> for MempoolConfig {
             index_unspendables: config.index_unspendables,
             #[cfg(feature = "liquid")]
             parent_network: config.parent_network,
+            #[cfg(feature = "liquid")]
+            supervised_assets_height: config.supervised_assets_height,
         }
     }
 }
@@ -650,13 +662,19 @@ impl Mempool {
 
             // Index issued assets & native asset pegins/pegouts/burns
             #[cfg(feature = "liquid")]
-            asset::index_mempool_tx_assets(
-                &tx,
-                self.config.network_type,
-                self.config.parent_network,
-                &mut self.asset_history,
-                &mut self.asset_issuance,
-            );
+            {
+                let next_height = self.chain.tip_height().map_or(0, |h| h.saturating_add(1));
+                let supervision_in_force =
+                    asset::supervision_active(self.config.supervised_assets_height, next_height);
+                asset::index_mempool_tx_assets(
+                    &tx,
+                    self.config.network_type,
+                    self.config.parent_network,
+                    supervision_in_force,
+                    &mut self.asset_history,
+                    &mut self.asset_issuance,
+                );
+            }
         }
     }
 
@@ -1085,6 +1103,11 @@ mod tests {
                 .filter_map(|outpoint| Some((outpoint, self.0.get(&outpoint)?.clone())))
                 .collect()
         }
+
+        #[cfg(feature = "liquid")]
+        fn tip_height(&self) -> Option<u32> {
+            Some(0)
+        }
     }
 
     fn script() -> Script {
@@ -1163,6 +1186,8 @@ mod tests {
             index_unspendables: false,
             #[cfg(feature = "liquid")]
             parent_network: BNetwork::Regtest,
+            #[cfg(feature = "liquid")]
+            supervised_assets_height: Network::LiquidRegtest.default_supervised_assets_height(),
         };
         let metrics = Metrics::new("127.0.0.1:0".parse().unwrap());
         Mempool::with_chain(Arc::new(chain), &metrics, config)

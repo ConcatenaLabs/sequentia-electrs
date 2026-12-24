@@ -117,6 +117,8 @@ impl TestRunner {
 
             #[cfg(feature = "liquid")]
             asset_db_path: None, // XXX
+            #[cfg(feature = "liquid")]
+            supervised_assets_height: network_type.default_supervised_assets_height(),
             #[cfg(feature = "sequentia")]
             contract_registry_url: None,
             #[cfg(feature = "liquid")]

@@ -104,6 +104,20 @@ impl Network {
         }
     }
 
+    /// Default activation height for supervised asset id derivation (0 = disabled).
+    /// Matches `consensus.supervised_assets_height` in Sequentia `src/chainparams.cpp`.
+    #[cfg(feature = "liquid")]
+    pub fn default_supervised_assets_height(self) -> u32 {
+        match self {
+            Network::SequentiaTestnet => 94_600,
+            #[cfg(feature = "sequentia")]
+            Network::LiquidRegtest => 1,
+            #[cfg(not(feature = "sequentia"))]
+            Network::LiquidRegtest => 0,
+            Network::Liquid | Network::LiquidTestnet => 0,
+        }
+    }
+
     pub fn names() -> Vec<String> {
         #[cfg(not(feature = "liquid"))]
         return vec![
