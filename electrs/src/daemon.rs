@@ -147,6 +147,56 @@ pub struct BlockchainInfo {
     pub initialblockdownload: Option<bool>,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ChainTip {
+    pub height: u32,
+    pub hash: String,
+    pub branchlen: u32,
+    pub status: String,
+}
+
+fn active_tip_height(tips: &[ChainTip]) -> Option<u32> {
+    tips.iter()
+        .find(|tip| tip.status == "active")
+        .map(|tip| tip.height)
+}
+
+fn has_higher_pending_branch(tips: &[ChainTip], blocks: u32) -> bool {
+    tips.iter().any(|tip| {
+        tip.height > blocks && matches!(tip.status.as_str(), "headers-only" | "valid-headers")
+    })
+}
+
+/// Whether the daemon is ready for indexing based on `getblockchaininfo` and,
+/// when `blocks < headers` outside initial block download, the branch statuses
+/// from `getchaintips`.
+///
+/// On Sequentia, a Bitcoin reorg below an anchor causes the node to invalidate
+/// and drop blocks while retaining the dropped branch's headers, leaving
+/// `headers > blocks` until the rebuilt active chain overtakes it. Once out of
+/// IBD, startup proceeds if `getchaintips` confirms an active tip at or below
+/// `info.blocks` and no higher branch is still downloading or validating
+/// (`"headers-only"` or `"valid-headers"`). Settled non-active tips such as
+/// `"invalid"` or `"valid-fork"` do not block startup.
+fn is_daemon_synced(info: &BlockchainInfo, tips: Option<&[ChainTip]>) -> bool {
+    match info.initialblockdownload {
+        Some(true) => false,
+        None => info.blocks >= info.headers,
+        Some(false) => {
+            if info.blocks >= info.headers {
+                return true;
+            }
+            match tips {
+                Some(tips) => {
+                    active_tip_height(tips).map_or(false, |active| info.blocks >= active)
+                        && !has_higher_pending_branch(tips, info.blocks)
+                }
+                None => false,
+            }
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug)]
 struct NetworkInfo {
     version: u64,
@@ -556,11 +606,42 @@ impl Daemon {
         if blockchain_info.pruned {
             bail!("pruned node is not supported (use '-prune=0' bitcoind flag)".to_owned())
         }
-        loop {
-            let info = daemon.getblockchaininfo()?;
+        daemon.wait_for_sync(Duration::from_secs(5))?;
+        Ok(daemon)
+    }
 
-            if !info.initialblockdownload.unwrap_or(false) && info.blocks == info.headers {
-                break;
+    fn wait_for_sync(&self, retry_delay: Duration) -> Result<()> {
+        loop {
+            let info = self.getblockchaininfo()?;
+            let synced = if info.initialblockdownload == Some(false) && info.blocks < info.headers {
+                match self.getchaintips() {
+                    Ok(tips) => {
+                        let ready = is_daemon_synced(&info, Some(&tips));
+                        if ready {
+                            info!(
+                                "daemon out of IBD with active tip at height {} and no higher pending branch (headers at {}); starting",
+                                info.blocks, info.headers
+                            );
+                        }
+                        ready
+                    }
+                    Err(e @ Error(ErrorKind::Interrupt(_), _)) => return Err(e),
+                    Err(err) => {
+                        warn!(
+                            "getchaintips failed while checking sync state ({}/{}): {}; continuing to wait",
+                            info.blocks,
+                            info.headers,
+                            err.display_chain()
+                        );
+                        false
+                    }
+                }
+            } else {
+                is_daemon_synced(&info, None)
+            };
+
+            if synced {
+                return Ok(());
             }
 
             warn!(
@@ -569,9 +650,8 @@ impl Daemon {
                 info.headers,
                 info.verificationprogress * 100.0
             );
-            signal.wait(Duration::from_secs(5), false)?;
+            self.signal.wait(retry_delay, false)?;
         }
-        Ok(daemon)
     }
 
     #[trace]
@@ -756,6 +836,12 @@ impl Daemon {
     pub fn getblockchaininfo(&self) -> Result<BlockchainInfo> {
         let info: Value = self.request("getblockchaininfo", json!([]))?;
         Ok(from_value(info).chain_err(|| "invalid blockchain info")?)
+    }
+
+    #[trace]
+    pub fn getchaintips(&self) -> Result<Vec<ChainTip>> {
+        let tips: Value = self.request("getchaintips", json!([]))?;
+        Ok(from_value(tips).chain_err(|| "invalid chaintips")?)
     }
 
     #[trace]
@@ -1095,7 +1181,21 @@ impl Daemon {
 
 #[cfg(test)]
 mod tests {
-    use super::recycle_due;
+    use super::{
+        active_tip_height, is_daemon_synced, recycle_due, BlockchainInfo, ChainTip, CookieGetter,
+        Daemon,
+    };
+    use crate::chain::Network;
+    use crate::errors::Result;
+    use crate::metrics::Metrics;
+    use crate::signal::Waiter;
+    use serde_json::Value;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{SocketAddr, TcpListener};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::thread;
     use std::time::Duration;
 
     const COOLDOWN: Duration = Duration::from_secs(30);
@@ -1103,6 +1203,111 @@ mod tests {
 
     fn secs(n: u64) -> Duration {
         Duration::from_secs(n)
+    }
+
+    fn sample_info(blocks: u32, headers: u32, ibd: Option<bool>) -> BlockchainInfo {
+        BlockchainInfo {
+            chain: "test".to_string(),
+            blocks,
+            headers,
+            bestblockhash: "00".repeat(32),
+            pruned: false,
+            verificationprogress: 1.0,
+            initialblockdownload: ibd,
+        }
+    }
+
+    struct DummyCookie;
+    impl CookieGetter for DummyCookie {
+        fn get(&self) -> Result<Vec<u8>> {
+            Ok(b"user:pass".to_vec())
+        }
+    }
+
+    fn test_network() -> Network {
+        #[cfg(not(feature = "liquid"))]
+        {
+            Network::Regtest
+        }
+        #[cfg(feature = "liquid")]
+        {
+            Network::LiquidRegtest
+        }
+    }
+
+    /// Spawn a minimal HTTP/1.1 JSON-RPC mock server that serves requests on a single
+    /// persistent connection (as `Daemon` uses) until the client disconnects.
+    /// `handler` returns `Ok(result)` for a JSON-RPC result or `Err((code, message))`
+    /// for a JSON-RPC error response.
+    fn spawn_mock_rpc<F>(handler: F) -> (SocketAddr, thread::JoinHandle<()>)
+    where
+        F: Fn(&str, usize) -> std::result::Result<Value, (i64, &'static str)> + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut call_num = 0usize;
+            loop {
+                let mut content_length = 0usize;
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) => return,
+                        Ok(_) => {
+                            let trimmed = line.trim();
+                            if trimmed.is_empty() {
+                                break;
+                            }
+                            if let Some(rest) = trimmed.strip_prefix("Content-Length:") {
+                                content_length = rest.trim().parse().unwrap();
+                            }
+                        }
+                        Err(_) => return,
+                    }
+                }
+                let mut body = vec![0u8; content_length];
+                if reader.read_exact(&mut body).is_err() {
+                    return;
+                }
+                let req: Value = serde_json::from_slice(&body).unwrap();
+                let method = req["method"].as_str().unwrap();
+                let id = req["id"].clone();
+                call_num += 1;
+                let (status_line, payload) = match handler(method, call_num) {
+                    Ok(result) => (
+                        "HTTP/1.1 200 OK",
+                        json!({ "result": result, "error": null, "id": id }),
+                    ),
+                    Err((code, msg)) => (
+                        "HTTP/1.1 500 Internal Server Error",
+                        json!({ "result": null, "error": { "code": code, "message": msg }, "id": id }),
+                    ),
+                };
+                let reply = format!("{}\n", payload);
+                let resp = format!(
+                    "{}\r\nContent-Length: {}\r\n\r\n{}",
+                    status_line,
+                    reply.len(),
+                    reply
+                );
+                if stream.write_all(resp.as_bytes()).is_err() {
+                    return;
+                }
+            }
+        });
+        (addr, handle)
+    }
+
+    fn tip(height: u32, status: &str) -> ChainTip {
+        ChainTip {
+            height,
+            hash: "00".repeat(32),
+            branchlen: if status == "active" { 0 } else { 1 },
+            status: status.to_string(),
+        }
     }
 
     #[test]
@@ -1131,5 +1336,254 @@ mod tests {
     #[test]
     fn expired_after_cooldown_retries() {
         assert!(recycle_due(secs(600), MAX_AGE, Some(secs(31)), COOLDOWN));
+    }
+
+    #[test]
+    fn sync_ready_only_when_no_higher_pending_branch() {
+        // Normal synced state (blocks == headers).
+        assert!(is_daemon_synced(&sample_info(250_284, 250_284, Some(false)), None));
+
+        let behind = sample_info(250_284, 250_304, Some(false));
+
+        // Out of IBD with only settled non-active tips ("invalid" / "valid-fork") above blocks: ready.
+        let dropped_invalid = [tip(250_284, "active"), tip(250_304, "invalid")];
+        assert!(is_daemon_synced(&behind, Some(&dropped_invalid)));
+
+        let dropped_fork = [tip(250_284, "active"), tip(250_304, "valid-fork")];
+        assert!(is_daemon_synced(&behind, Some(&dropped_fork)));
+
+        // A "headers-only" or "valid-headers" tip above blocks means the node is still
+        // downloading/validating a longer chain: must keep waiting.
+        let downloading = [tip(250_284, "active"), tip(250_304, "headers-only")];
+        assert!(!is_daemon_synced(&behind, Some(&downloading)));
+
+        let validating = [tip(250_284, "active"), tip(250_304, "valid-headers")];
+        assert!(!is_daemon_synced(&behind, Some(&validating)));
+
+        // A lower or equal-height headers-only tip does not block when the higher tip is invalid.
+        let lower_pending = [
+            tip(250_284, "active"),
+            tip(250_284, "headers-only"),
+            tip(250_304, "invalid"),
+        ];
+        assert!(is_daemon_synced(&behind, Some(&lower_pending)));
+
+        // Active tip ahead of info.blocks or missing active tip: keep waiting.
+        let advancing = [tip(250_285, "active"), tip(250_304, "invalid")];
+        assert!(!is_daemon_synced(&behind, Some(&advancing)));
+
+        let no_active = [tip(250_304, "invalid")];
+        assert!(!is_daemon_synced(&behind, Some(&no_active)));
+        assert!(!is_daemon_synced(&behind, None));
+
+        // Still in initial block download: never ready.
+        assert!(!is_daemon_synced(
+            &sample_info(250_284, 250_284, Some(true)),
+            Some(&dropped_invalid)
+        ));
+        assert!(!is_daemon_synced(
+            &sample_info(250_284, 250_304, Some(true)),
+            Some(&dropped_invalid)
+        ));
+
+        // Legacy daemon without initialblockdownload field falls back to blocks >= headers.
+        assert!(is_daemon_synced(&sample_info(100, 100, None), None));
+        assert!(!is_daemon_synced(
+            &sample_info(99, 100, None),
+            Some(&[tip(99, "active"), tip(100, "invalid")])
+        ));
+    }
+
+    #[test]
+    fn extracts_active_tip_height_from_chaintips() {
+        let tips = vec![
+            tip(250_304, "invalid"),
+            tip(250_290, "valid-fork"),
+            tip(250_284, "active"),
+        ];
+        assert_eq!(active_tip_height(&tips), Some(250_284));
+        assert_eq!(active_tip_height(&tips[..2]), None);
+    }
+
+    #[test]
+    fn daemon_starts_when_headers_stay_above_blocks_on_dropped_branch() {
+        let chaintips_calls = Arc::new(AtomicUsize::new(0));
+        let chaintips_calls_srv = Arc::clone(&chaintips_calls);
+
+        let (addr, server) = spawn_mock_rpc(move |method, _| match method {
+            "getnetworkinfo" => Ok(json!({
+                "version": 220100,
+                "subversion": "/Sequentia:22.1.0/",
+                "relayfee": 0.00001
+            })),
+            "getblockchaininfo" => Ok(json!({
+                "chain": "test",
+                "blocks": 250284,
+                "headers": 250304,
+                "bestblockhash": "00".repeat(32),
+                "pruned": false,
+                "verificationprogress": 1.0,
+                "initialblockdownload": false
+            })),
+            "getchaintips" => {
+                chaintips_calls_srv.fetch_add(1, Ordering::SeqCst);
+                Ok(json!([
+                    {
+                        "height": 250284,
+                        "hash": "00".repeat(32),
+                        "branchlen": 0,
+                        "status": "active"
+                    },
+                    {
+                        "height": 250304,
+                        "hash": "ff".repeat(32),
+                        "branchlen": 20,
+                        "status": "invalid"
+                    }
+                ]))
+            }
+            other => panic!("unexpected RPC method: {}", other),
+        });
+
+        let signal = Waiter::start(crossbeam_channel::never());
+        let metrics = Metrics::new("127.0.0.1:0".parse().unwrap());
+        let daemon = Daemon::new(
+            &PathBuf::from("."),
+            &PathBuf::from("."),
+            addr,
+            None,
+            1,
+            Arc::new(DummyCookie),
+            test_network(),
+            signal,
+            &metrics,
+            None,
+        )
+        .expect("daemon should start when out of IBD and higher tip is invalid");
+
+        assert_eq!(chaintips_calls.load(Ordering::SeqCst), 1);
+        drop(daemon);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn wait_for_sync_waits_through_ibd_pending_branches_and_chaintips_error() {
+        let gbi_calls = Arc::new(AtomicUsize::new(0));
+        let gbi_calls_srv = Arc::clone(&gbi_calls);
+        let ct_calls = Arc::new(AtomicUsize::new(0));
+        let ct_calls_srv = Arc::clone(&ct_calls);
+
+        let (addr, server) = spawn_mock_rpc(move |method, _| match method {
+            "getnetworkinfo" => Ok(json!({
+                "version": 220100,
+                "subversion": "/Sequentia:22.1.0/",
+                "relayfee": 0.00001
+            })),
+            "getblockchaininfo" => {
+                let n = gbi_calls_srv.fetch_add(1, Ordering::SeqCst);
+                // Calls 0 & 1 happen during Daemon::new (pruned check + initial sync check).
+                // Subsequent calls exercise wait_for_sync:
+                // Call 2: still in IBD -> must wait (no getchaintips)
+                // Call 3: out of IBD, higher headers-only branch -> must wait
+                // Call 4: out of IBD, higher valid-headers branch -> must wait
+                // Call 5: out of IBD, getchaintips RPC error -> warn and wait (do not abort)
+                // Call 6: out of IBD, only invalid/valid-fork tips above blocks -> ready
+                match n {
+                    0 | 1 => Ok(json!({
+                        "chain": "test",
+                        "blocks": 250284,
+                        "headers": 250284,
+                        "bestblockhash": "00".repeat(32),
+                        "pruned": false,
+                        "verificationprogress": 1.0,
+                        "initialblockdownload": false
+                    })),
+                    2 => Ok(json!({
+                        "chain": "test",
+                        "blocks": 250200,
+                        "headers": 250304,
+                        "bestblockhash": "00".repeat(32),
+                        "pruned": false,
+                        "verificationprogress": 0.99,
+                        "initialblockdownload": true
+                    })),
+                    3 => Ok(json!({
+                        "chain": "test",
+                        "blocks": 250280,
+                        "headers": 250304,
+                        "bestblockhash": "00".repeat(32),
+                        "pruned": false,
+                        "verificationprogress": 1.0,
+                        "initialblockdownload": false
+                    })),
+                    4 => Ok(json!({
+                        "chain": "test",
+                        "blocks": 250282,
+                        "headers": 250304,
+                        "bestblockhash": "00".repeat(32),
+                        "pruned": false,
+                        "verificationprogress": 1.0,
+                        "initialblockdownload": false
+                    })),
+                    5 => Ok(json!({
+                        "chain": "test",
+                        "blocks": 250284,
+                        "headers": 250304,
+                        "bestblockhash": "00".repeat(32),
+                        "pruned": false,
+                        "verificationprogress": 1.0,
+                        "initialblockdownload": false
+                    })),
+                    _ => Ok(json!({
+                        "chain": "test",
+                        "blocks": 250285,
+                        "headers": 250304,
+                        "bestblockhash": "11".repeat(32),
+                        "pruned": false,
+                        "verificationprogress": 1.0,
+                        "initialblockdownload": false
+                    })),
+                }
+            }
+            "getchaintips" => match ct_calls_srv.fetch_add(1, Ordering::SeqCst) {
+                0 => Ok(json!([
+                    { "height": 250280, "hash": "00".repeat(32), "branchlen": 0, "status": "active" },
+                    { "height": 250285, "hash": "aa".repeat(32), "branchlen": 5, "status": "headers-only" }
+                ])),
+                1 => Ok(json!([
+                    { "height": 250282, "hash": "00".repeat(32), "branchlen": 0, "status": "active" },
+                    { "height": 250285, "hash": "aa".repeat(32), "branchlen": 3, "status": "valid-headers" }
+                ])),
+                2 => Err((-32601, "Method not found")),
+                _ => Ok(json!([
+                    { "height": 250285, "hash": "11".repeat(32), "branchlen": 0, "status": "active" },
+                    { "height": 250290, "hash": "bb".repeat(32), "branchlen": 5, "status": "valid-fork" },
+                    { "height": 250304, "hash": "ff".repeat(32), "branchlen": 19, "status": "invalid" }
+                ])),
+            },
+            other => panic!("unexpected RPC method: {}", other),
+        });
+
+        let signal = Waiter::start(crossbeam_channel::never());
+        let metrics = Metrics::new("127.0.0.1:0".parse().unwrap());
+        let daemon = Daemon::new(
+            &PathBuf::from("."),
+            &PathBuf::from("."),
+            addr,
+            None,
+            1,
+            Arc::new(DummyCookie),
+            test_network(),
+            signal,
+            &metrics,
+            None,
+        )
+        .unwrap();
+
+        daemon.wait_for_sync(Duration::from_millis(10)).unwrap();
+        assert_eq!(gbi_calls.load(Ordering::SeqCst), 7);
+        assert_eq!(ct_calls.load(Ordering::SeqCst), 4);
+        drop(daemon);
+        server.join().unwrap();
     }
 }
